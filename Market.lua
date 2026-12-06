@@ -12,8 +12,28 @@ local M = {}
 AF.Market = M
 
 local AH = C_AuctionHouse
+local GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
 
-M.DURATIONS = { { id = 1, label = "12h" }, { id = 2, label = "24h" }, { id = 3, label = "48h" } }
+-- Forever's auction lengths (TSM's Forever constants): 2, 8 and 24 hours.
+M.DURATIONS = { { id = 1, label = "2h" }, { id = 2, label = "8h" }, { id = 3, label = "24h" } }
+
+-- Time left on a listing. Stackable (commodity) results give exact seconds; other
+-- items only a band: 0 = under 30m, 1 = 30m-2h, 2 = 2-12h, 3 = over 12h.
+local BAND_TEXT = { [0] = "<30m", [1] = "30m-2h", [2] = "2-12h", [3] = "12h+" }
+local BAND_MAX = { [0] = 1800, [1] = 7200, [2] = 43200, [3] = 86400 }
+function M.TimeLeftText(row)
+    local sec = row and row.timeLeft
+    if sec then
+        if sec < 3600 then return math.max(1, math.floor(sec / 60)) .. "m" end
+        return math.floor(sec / 3600) .. "h"
+    end
+    return row and row.timeBand and BAND_TEXT[row.timeBand] or "?"
+end
+-- Upper bound on seconds left (for "ends within" counts).
+function M.TimeLeftMax(row)
+    if row.timeLeft then return row.timeLeft end
+    return row.timeBand and BAND_MAX[row.timeBand] or nil
+end
 
 -- Price helpers ---------------------------------------------------------------
 
@@ -29,6 +49,60 @@ end
 function M.UndercutPrice(lowest)
     local step = math.max(1, math.min(AF.settings.undercut or 100, math.floor(lowest * 0.01)))
     return M.RoundPrice(lowest - step)
+end
+
+local function RoundUp(price)
+    if AH.SupportsCopperValues and not AH.SupportsCopperValues() then
+        return math.max(100, math.ceil(price / 100) * 100)
+    end
+    return math.max(1, math.ceil(price))
+end
+
+-- Suggested listing price for something you're selling. Protects your gold first:
+--   floor   = never below what you paid (break-even after the AH cut, if you bought it
+--             through the Flipper tab), nor below what a vendor would give you.
+--   compete = one undercut under the cheapest OTHER listing, capped at 1.5x the market
+--             value so you don't chase an overpriced listing up.
+--   hold    = if undercutting would mean going under your floor, the price stays at the
+--             floor and you're told to wait: the cheaper listings have to sell first.
+--   alone   = no other sellers: the market value (TSM, else your scans), else the floor.
+-- Returns { price, floor, market, lowest, hold, why, soldPerDay }
+function M.SuggestSellPrice(itemID, lowestOther)
+    local s = AF.settings
+    local cut = s.cut or 0.05
+    local market = AF.TSMMarket(itemID)
+    if not market then
+        local hist = AF:RealmData().items[itemID]
+        market = hist and AF.HistoryValue(hist) or nil
+    end
+    local vendor = select(11, GetItemInfo(itemID)) or 0
+    local be = M.BreakEven(itemID)
+    local floor = math.max(be or 0, vendor > 0 and vendor / (1 - cut) or 0)
+    local r = { market = market, lowest = lowestOther, floor = floor > 0 and RoundUp(floor) or nil, breakEven = be }
+    r.soldPerDay = AF.TSMRatio and AF.TSMRatio(s.tsmSoldSource, itemID) or nil
+
+    if lowestOther then
+        local p = M.UndercutPrice(lowestOther)
+        r.why = "undercuts the cheapest other listing"
+        if market and p > market * 1.5 then
+            p = M.RoundPrice(market * 1.5)
+            r.why = "other sellers are far above market value: capped at 1.5x market"
+        end
+        if r.floor and p < r.floor then
+            r.price, r.hold = r.floor, true
+            r.why = be and "cheaper listings are below what you paid: hold, or list at your break-even and wait"
+                or "cheaper listings are below the vendor price: sell to a vendor instead"
+        else
+            r.price = p
+        end
+    elseif market then
+        r.price = math.max(M.RoundPrice(market), r.floor or 0)
+        r.why = "no other sellers: listed at market value"
+    elseif r.floor then
+        r.price = r.floor
+        r.why = "no other sellers and no market data: listed at your floor"
+    end
+    return r
 end
 
 -- Lowest unit price break-even for something we know the cost of (after the AH cut).
@@ -84,7 +158,7 @@ local function ReadItem(itemKey)
         if r and r.buyoutAmount and r.buyoutAmount > 0 then
             rows[#rows + 1] = {
                 price = r.buyoutAmount, qty = r.quantity or 1, mine = r.containsOwnerItem and true or false,
-                auctionID = r.auctionID, timeLeft = r.timeLeftSeconds, link = r.itemLink,
+                auctionID = r.auctionID, timeLeft = r.timeLeftSeconds, timeBand = r.timeLeft, link = r.itemLink,
             }
         end
     end
@@ -335,6 +409,7 @@ end
 local checkQueued = false
 AF:RegisterEvent("OWNED_AUCTIONS_UPDATED", function()
     M.owned = ReadOwned()
+    if AF.OnOwnedSnapshot then AF:OnOwnedSnapshot(M.owned) end
     if AF.OnOwnedUpdated then AF:OnOwnedUpdated() end
     -- Only search in the background right after opening, or while our tab is on
     -- screen, so our searches never fight with what you browse in the normal tabs.
@@ -421,9 +496,11 @@ end
 
 function AF:NotifyUndercut(itemID, mine, other)
     local _, link = GetItemInfo(itemID)
-    self:Print(string.format("|cffff4040Undercut!|r %s  yours %s  now lowest %s  (suggested %s)",
-        link or ("item " .. itemID), AF.FormatMoney(mine), AF.FormatMoney(other),
-        AF.FormatMoney(M.UndercutPrice(other))))
+    local sug = M.SuggestSellPrice(itemID, other)
+    local advice = sug.hold and ("hold: that's below your break-even " .. AF.FormatMoney(sug.floor))
+        or ("suggested " .. AF.FormatMoney(sug.price))
+    self:Print(string.format("|cffff4040Undercut!|r %s  yours %s  now lowest %s  (%s)",
+        link or ("item " .. itemID), AF.FormatMoney(mine), AF.FormatMoney(other), advice))
     local sound = SOUNDKIT and (SOUNDKIT.RAID_WARNING or SOUNDKIT.UI_AUTO_QUEST_COMPLETE)
     if sound then PlaySound(sound) end
 end

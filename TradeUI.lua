@@ -47,6 +47,26 @@ local function ItemInfo(itemID)
     return colored, link, icon, name
 end
 
+-- Fits an item name into its label: large font if it fits on one line, then normal
+-- font, then wrapped onto two lines (smallFont for tight spots).
+local function FitTitle(fs, text, smallFont)
+    fs:SetWordWrap(false)
+    if fs.SetMaxLines then fs:SetMaxLines(1) end
+    fs:SetFontObject("GameFontNormalLarge")
+    fs:SetText(text)
+    local avail = fs:GetWidth()
+    local function width()
+        return fs.GetUnboundedStringWidth and fs:GetUnboundedStringWidth() or fs:GetStringWidth()
+    end
+    if avail and avail > 0 and width() <= avail then return end
+    fs:SetFontObject("GameFontNormal")
+    if avail and avail > 0 and width() <= avail then return end
+    fs:SetFontObject(smallFont or "GameFontNormal")
+    fs:SetWordWrap(true)
+    if fs.SetMaxLines then fs:SetMaxLines(2) end
+    fs:SetText(text)
+end
+
 local function ParseGold(text)
     local g = tonumber(text)
     if not g or g <= 0 then return nil end
@@ -88,9 +108,23 @@ function AF:BuildBuyView(p, v)
 
     v.title = MakeLabel(v, "GameFontNormalLarge")
     v.title:SetPoint("TOPLEFT", v.icon, "TOPRIGHT", 10, -2)
+    v.title:SetPoint("TOPRIGHT", v, "TOPRIGHT", -100, -12) -- stop before the Back button
+    v.title:SetJustifyV("TOP")
 
     v.sub = MakeLabel(v, "GameFontHighlightSmall")
     v.sub:SetPoint("TOPLEFT", v.title, "BOTTOMLEFT", 0, -4)
+
+    -- Market check: a one-line summary of the live listings so you can tell at a
+    -- glance whether the deal is real (filled in by VerifyText below).
+    v.verify = MakeLabel(v, "GameFontHighlightSmall")
+    v.verify:SetPoint("TOPLEFT", 12, -49)
+    v.verify:SetPoint("TOPRIGHT", -12, -49)
+    v.verify:SetWordWrap(false)
+
+    v.backBtn = MakeButton(v, "< Back", 80, 22, function()
+        p:ShowView(AF.buyReturn or "deals")
+    end)
+    v.backBtn:SetPoint("TOPRIGHT", -12, -10)
 
     local qLabel = MakeLabel(v, "GameFontNormalSmall")
     qLabel:SetPoint("TOPLEFT", 12, -62)
@@ -101,7 +135,7 @@ function AF:BuildBuyView(p, v)
     v.qty:SetText("1")
     v.qty:SetScript("OnTextChanged", function(_, user) if user then v:UpdateEstimate() end end)
 
-    v.maxBtn = MakeButton(v, "All under profit", 110, 22, function() v:FillProfitable() end)
+    v.maxBtn = MakeButton(v, "Safe qty", 80, 22, function() v:FillProfitable() end)
     v.maxBtn:SetPoint("LEFT", v.qty, "RIGHT", 8, 0)
     v.refreshBtn = MakeButton(v, "Refresh", 70, 22, function() v:Lookup() end)
     v.refreshBtn:SetPoint("LEFT", v.maxBtn, "RIGHT", 4, 0)
@@ -120,6 +154,14 @@ function AF:BuildBuyView(p, v)
         end
     end)
     v.buyBtn:SetPoint("TOPRIGHT", -12, -58)
+
+    -- Verdict from the safety checks on the live listings (hidden while buying)
+    v.verdict = MakeLabel(v, "GameFontHighlightSmall")
+    v.verdict:SetPoint("TOPLEFT", 12, -96)
+    v.verdict:SetPoint("TOPRIGHT", -12, -96)
+    v.verdict:SetHeight(28)
+    v.verdict:SetJustifyV("TOP")
+    v.verdict:SetWordWrap(true)
 
     -- Confirm bar (shown during a purchase)
     v.bar = CreateFrame("Frame", nil, v)
@@ -148,9 +190,19 @@ function AF:BuildBuyView(p, v)
     h2:SetPoint("LEFT", h1, "RIGHT", 10, 0)
     h2:SetWidth(70)
     h2:SetText("Available")
+    local ht = MakeLabel(v, "GameFontNormalSmall", "RIGHT")
+    ht:SetPoint("LEFT", h2, "RIGHT", 10, 0)
+    ht:SetWidth(60)
+    ht:SetText("Time left")
     local h3 = MakeLabel(v, "GameFontNormalSmall", "LEFT")
-    h3:SetPoint("LEFT", h2, "RIGHT", 14, 0)
+    h3:SetPoint("LEFT", ht, "RIGHT", 14, 0)
     h3:SetText("Cumulative cost to buy up to this row")
+
+    -- When the listings you'd compete with end (sell or expire), for timing your post.
+    v.timing = MakeLabel(v, "GameFontHighlightSmall")
+    v.timing:SetPoint("TOPLEFT", 12, -124)
+    v.timing:SetPoint("TOPRIGHT", -12, -124)
+    v.timing:SetWordWrap(false)
 
     v.rows = {}
     for i = 1, BUY_ROWS do
@@ -171,8 +223,11 @@ function AF:BuildBuyView(p, v)
         r.qty = MakeLabel(r, "GameFontHighlight", "RIGHT")
         r.qty:SetPoint("LEFT", r.price, "RIGHT", 10, 0)
         r.qty:SetWidth(70)
+        r.time = MakeLabel(r, "GameFontHighlightSmall", "RIGHT")
+        r.time:SetPoint("LEFT", r.qty, "RIGHT", 10, 0)
+        r.time:SetWidth(60)
         r.note = MakeLabel(r, "GameFontHighlightSmall", "LEFT")
-        r.note:SetPoint("LEFT", r.qty, "RIGHT", 14, 0)
+        r.note:SetPoint("LEFT", r.time, "RIGHT", 14, 0)
         r:SetScript("OnClick", function(btn)
             local row = btn.data
             if not row or row.mine then return end
@@ -199,24 +254,166 @@ function AF:BuildBuyView(p, v)
         end
     end
 
-    -- the quantity that still earns the configured ROI, based on the live listings
-    function v:FillProfitable()
+    -- Runs the safety checks (AF.Assess) on the live listings.
+    function v:Assess()
         local res = self.result
-        if not res then return end
+        if not res or not self.target then self.assess = nil return end
+        local entries = {}
+        for _, r in ipairs(res.rows) do
+            if not r.mine then
+                local unit = res.commodity and r.price or (r.price / math.max(1, r.qty))
+                entries[#entries + 1] = { unit = unit, qty = r.qty }
+            end
+        end
+        table.sort(entries, function(x, y) return x.unit < y.unit end)
+        local kind = "market"
+        for _, d in ipairs(AF.allDeals or {}) do
+            if d.itemID == self.target then kind = d.kind break end
+        end
+        self.assess = AF:Judge(self.target, kind, { entries = entries, scan = AF.lastScan })
+    end
+
+    -- the quantity the safety checks allow, from the live listings
+    function v:FillProfitable()
+        local a = self.assess
+        if not a then return end
+        if self.result and self.result.commodity then
+            if (a.qty or 0) > 0 then self.qty:SetText(tostring(a.qty)) end
+        else
+            -- single items: select the cheapest listing under the safe price
+            self.selected = nil
+            for i, r in ipairs(self.result and self.result.rows or {}) do
+                if not r.mine and a.cutoff and r.price / math.max(1, r.qty) <= a.cutoff then
+                    self.selected = i
+                    break
+                end
+            end
+        end
+        self:Refresh()
+    end
+
+    -- Listings you'd be competing with when you relist: priced above the safe buy price
+    -- (you wouldn't buy them) and at or under your resale price. Counts how many units
+    -- end (sell or expire) soon, so you can post after the cheap competition clears.
+    function v:TimingText()
+        local res = self.result
+        if not res then return "" end
+        local a = self.assess
+        local low = (a and a.cutoff and a.cutoff > 0) and a.cutoff or 0
+        local high = (a and a.exit) or AF.TSMMarket(self.target)
+        if not high then return "" end
+        local soon, mid, later, unknown = 0, 0, 0, 0
+        for _, r in ipairs(res.rows) do
+            local unit = res.commodity and r.price or (r.price / math.max(1, r.qty))
+            if not r.mine and unit > low and unit <= high then
+                local left = M.TimeLeftMax(r)
+                if not left then unknown = unknown + r.qty
+                elseif left <= 7200 then soon = soon + r.qty
+                elseif left <= 43200 then mid = mid + r.qty
+                else later = later + r.qty end
+            end
+        end
+        local total = soon + mid + later + unknown
+        if total == 0 then
+            return "|cff1eff00Timing: no other listings between the safe buy price and your resale price (" .. AF.FormatMoney(high) .. ").|r"
+        end
+        local advice
+        if soon >= total * 0.5 then
+            advice = "|cff1eff00most end within 2h: post after they clear|r"
+        elseif later >= total * 0.5 then
+            advice = "|cffff9a33most have 12h+ left: expect to wait, or undercut them|r"
+        else
+            advice = "|cffffd100mixed: check again before you post|r"
+        end
+        return string.format("Timing: %d unit%s compete up to your resale price %s  -  end within 2h: %d, 2-12h: %d, 12h+: %d%s  -  %s",
+            total, total == 1 and "" or "s", AF.FormatMoney(high), soon, mid, later,
+            unknown > 0 and (", unknown: " .. unknown) or "", advice)
+    end
+
+    function v:VerdictText()
+        local a = self.assess
+        if not a then return "" end
+        if a.rejected then
+            local t = {}
+            for _, x in ipairs(a.vetoes) do t[#t + 1] = x.text end
+            return "|cffff4040NOT A SAFE BUY:|r " .. table.concat(t, "; ")
+        end
+        local days
+        if a.days == 0 then days = "sells to a vendor"
+        elseif not a.days then days = "time to sell unknown"
+        elseif a.days < 1 then days = "under a day to sell"
+        else days = string.format("about %d days to sell", math.floor(a.days + 0.5)) end
+        return string.format(
+            "|cff1eff00SAFE:|r buy up to %d (limited by %s) for %s  -  resell around %s (%s)  -  needs %d%% ROI, gets %d%%  -  %s  -  expected profit %s",
+            a.qty, a.limit or "?", AF.FormatMoney(a.cost), AF.FormatMoney(a.exit), a.exitSource or "?",
+            math.floor((a.req or 0) * 100 + 0.5), math.floor((a.roi or 0) * 100 + 0.5), days, AF.FormatMoney(a.profit))
+    end
+
+    -- The price at which a flip still earns the configured ROI (same rule as FillProfitable).
+    function v:FlipCutoff()
+        if self.assess and self.assess.cutoff and self.assess.cutoff > 0 then return self.assess.cutoff end
         local market = AF.TSMMarket(self.target)
         local deal
         for _, d in ipairs(AF.deals or {}) do
             if d.itemID == self.target then deal = d break end
         end
-        local ref = (deal and deal.net) or (market and market * (1 - AF.settings.cut))
-        if not ref then return end
-        local maxBuy = ref / (1 + AF.settings.minROI)
-        local n = 0
+        local net = (deal and deal.net) or (market and market * (1 - AF.settings.cut))
+        if not net then return nil end
+        return net / (1 + AF.settings.minROI)
+    end
+
+    -- Summary of the live listings: how deep the market is, how the cheapest price
+    -- compares with the live market and with TSM, and how much is under the cutoff.
+    function v:VerifyText()
+        local res = self.result
+        if not res then return self.loading and "|cff808080checking live listings...|r" or "" end
+        local others, units = {}, 0
         for _, r in ipairs(res.rows) do
-            if not r.mine and r.price <= maxBuy then n = n + r.qty end
+            if not r.mine then
+                others[#others + 1] = r
+                units = units + r.qty
+            end
         end
-        self.qty:SetText(tostring(math.max(1, n)))
-        self:UpdateEstimate()
+        if #others == 0 then
+            return "|cffff9a33No listings from other sellers right now.|r"
+        end
+        local lowest = others[1].price
+        -- live market = price at the 25th percentile of the quantity listed
+        local need, acc, live = math.max(1, units * 0.25), 0, lowest
+        for _, r in ipairs(others) do
+            acc = acc + r.qty
+            live = r.price
+            if acc >= need then break end
+        end
+
+        local bits = {}
+        bits[#bits + 1] = string.format("%d listing%s, %d unit%s", #others, #others == 1 and "" or "s",
+            units, units == 1 and "" or "s")
+        bits[#bits + 1] = "lowest " .. AF.FormatMoney(lowest)
+        bits[#bits + 1] = "live market " .. AF.FormatMoney(live)
+
+        local market = AF.TSMMarket(self.target)
+        if market and market > 0 then
+            local diff = (lowest / market - 1) * 100
+            local tone = diff <= -15 and "|cff1eff00" or (diff <= 5 and "|cffffd100" or "|cffff9a33")
+            bits[#bits + 1] = string.format("%slowest is %d%% %s TSM market (%s)|r", tone,
+                math.floor(math.abs(diff) + 0.5), diff < 0 and "below" or "above", AF.FormatMoney(market))
+        end
+        if live > lowest * 1.5 then
+            bits[#bits + 1] = "|cffff9a33lowest is far under the rest: check it's not a one-off|r"
+        end
+
+        local cutoff = self:FlipCutoff()
+        if cutoff then
+            local under = 0
+            for _, r in ipairs(others) do
+                if r.price <= cutoff then under = under + r.qty end
+            end
+            bits[#bits + 1] = under > 0
+                and string.format("|cff1eff00%d unit%s under the safe price (%s)|r", under, under == 1 and "" or "s", AF.FormatMoney(cutoff))
+                or string.format("|cffff9a33nothing under the safe price (%s)|r", AF.FormatMoney(cutoff))
+        end
+        return table.concat(bits, "  |cff808080-|r  ")
     end
 
     function v:Lookup()
@@ -227,6 +424,11 @@ function AF:BuildBuyView(p, v)
             self.loading = false
             self.result = res
             self.selected = nil
+            self:Assess()
+            if self.autoFill then
+                self.autoFill = false
+                if self.assess and not self.assess.rejected then self:FillProfitable() return end
+            end
             self:Refresh()
         end)
     end
@@ -251,6 +453,8 @@ function AF:BuildBuyView(p, v)
     function v:UpdatePurchase()
         local pend = M.pending
         local bar = self.bar
+        self.verdict:SetShown(not pend)
+        self.timing:SetShown(not pend)
         if not pend then bar:Hide() return end
         bar:Show()
         bar.confirm:SetShown(pend.state == "ready")
@@ -273,6 +477,11 @@ function AF:BuildBuyView(p, v)
                     text = "|cffff4040PRICE ROSE|r " .. text
                 end
             end
+            local a = self.assess
+            local unit = pend.unit or (pend.total and pend.qty and pend.qty > 0 and pend.total / pend.qty)
+            if a and (a.rejected or pend.qty > (a.qty or 0) or (unit and a.cutoff and unit > a.cutoff)) then
+                text = "|cffff4040NOT RECOMMENDED|r " .. text
+            end
             bar.text:SetText(text)
         elseif pend.state == "sent" then
             bar.text:SetText("Purchase sent...")
@@ -287,7 +496,10 @@ function AF:BuildBuyView(p, v)
         if NeedsAH(self, "Open the auction house to buy.") then return end
         if not self.target then
             self.title:SetText("Pick an item")
-            self.sub:SetText("Click a row in Deals to look up its live listings here.")
+            self.sub:SetText("Click a row in Deals, Picks or Buyouts to look up its live listings here.")
+            self.verify:SetText("")
+            self.verdict:SetText("")
+            self.timing:SetText("")
             self.icon:SetTexture(134400)
             for _, r in ipairs(self.rows) do r:Hide() end
             self.estimate:SetText("")
@@ -296,7 +508,7 @@ function AF:BuildBuyView(p, v)
             return
         end
         local colored, _, icon = ItemInfo(self.target)
-        self.title:SetText(colored)
+        FitTitle(self.title, colored, "GameFontNormalSmall")
         self.icon:SetTexture(icon)
 
         local market = AF.TSMMarket(self.target)
@@ -306,6 +518,11 @@ function AF:BuildBuyView(p, v)
         local be = M.BreakEven(self.target)
         if be then parts[#parts + 1] = "your break-even " .. AF.FormatMoney(be) end
         self.sub:SetText(table.concat(parts, "   "))
+        self.verify:SetText(self:VerifyText())
+        self.verdict:SetText(self.loading and "" or self:VerdictText())
+        self.timing:SetText(self.loading and "" or self:TimingText())
+        self.verdict:SetShown(not M.pending)
+        self.timing:SetShown(not M.pending)
 
         local res = self.result
         local cum = 0
@@ -315,6 +532,9 @@ function AF:BuildBuyView(p, v)
             if row then
                 r.price:SetText(AF.FormatMoney(row.price))
                 r.qty:SetText(tostring(row.qty))
+                local left = M.TimeLeftMax(row)
+                local tcol = (left and left <= 1800) and "|cffff9a33" or ((left and left <= 7200) and "|cffffd100" or "|cffc0c0c0")
+                r.time:SetText(tcol .. M.TimeLeftText(row) .. "|r")
                 if not row.mine then cum = cum + row.qty * row.price end
                 r.note:SetText(row.mine and "|cff9d9d9dyours|r" or AF.FormatMoney(cum))
                 r.sel:SetShown((not res.commodity) and self.selected == i)
@@ -332,20 +552,29 @@ function AF:BuildBuyView(p, v)
 end
 
 -- Open the Buy view for an item and look up its listings.
-function AF:BuyTarget(itemID)
+function AF:BuyTarget(itemID, qty)
     local panel = self.tabPanel
     if not panel then return end
     local v = panel.views.buy
     v.target = itemID
     v.result = nil
     v.selected = nil
-    -- default quantity: what the last scan said was worth buying
-    local qty = 1
-    for _, d in ipairs(self.deals or {}) do
-        if d.itemID == itemID and not d.snapshot then qty = math.min(d.units, 200) break end
-    end
-    v.qty:SetText(tostring(qty))
+    v.assess = nil
+    -- start with the safe quantity from Picks (if given); it's recalculated from the
+    -- live listings as soon as they arrive
+    v.qty:SetText(tostring(math.max(1, qty or 1)))
+    v.autoFill = true
     v:Lookup()
+end
+
+-- Gold changed: your limits changed, so re-run the checks on what's on screen.
+function AF:OnMoneyChangedBuy()
+    local panel = self.tabPanel
+    local v = panel and panel.views.buy
+    if v and v:IsVisible() and v.result then
+        v:Assess()
+        v:Refresh()
+    end
 end
 
 function AF:OnPurchaseState()
@@ -426,11 +655,13 @@ function AF:BuildSellView(p, v)
     local X = 440
     v.title = MakeLabel(v, "GameFontNormalLarge")
     v.title:SetPoint("TOPLEFT", X, -8)
+    v.title:SetPoint("TOPRIGHT", v, "TOPRIGHT", -12, -8)
+    v.title:SetJustifyV("TOP")
     v.title:SetText("Select an item")
 
     v.market = MakeLabel(v, "GameFontHighlightSmall")
-    v.market:SetPoint("TOPLEFT", X, -36)
-    v.market:SetWidth(420)
+    v.market:SetPoint("TOPLEFT", v.title, "BOTTOMLEFT", 0, -6)
+    v.market:SetPoint("TOPRIGHT", v, "TOPRIGHT", -12, 0)
     v.market:SetWordWrap(true)
     v.market:SetJustifyV("TOP")
 
@@ -455,11 +686,20 @@ function AF:BuildSellView(p, v)
     v.price:SetScript("OnTextChanged", function(_, user)
         if user then v.priceDirty = true v:UpdateInfo() end
     end)
-    v.sugBtn = MakeButton(v, "Undercut", 80, 22, function()
+    v.sugBtn = MakeButton(v, "Suggested", 84, 22, function()
+        if not v.sel then
+            AF:Print("Pick an item from your bags first.")
+            return
+        end
+        if not v.suggested then v:ComputeSuggestion() end
         if v.suggested then
             v.price:SetText(GoldText(v.suggested))
             v.priceDirty = false
             v:UpdateInfo()
+        elseif not v.result then
+            AF:Print("Still looking up the live listings for this item. Try again in a moment.")
+        else
+            AF:Print("No price to suggest: nobody else is listing it, and there's no TSM or scan value for it.")
         end
     end)
     v.sugBtn:SetPoint("LEFT", v.price, "RIGHT", 6, 0)
@@ -481,12 +721,12 @@ function AF:BuildSellView(p, v)
 
     v.info = MakeLabel(v, "GameFontHighlight")
     v.info:SetPoint("TOPLEFT", X, -196)
-    v.info:SetWidth(420)
+    v.info:SetPoint("TOPRIGHT", v, "TOPRIGHT", -12, -196)
     v.info:SetWordWrap(true)
     v.info:SetJustifyV("TOP")
 
     v.postBtn = MakeButton(v, "Post auction", 130, 28, function() v:DoPost() end)
-    v.postBtn:SetPoint("TOPLEFT", X, -290)
+    v.postBtn:SetPoint("TOPLEFT", X, -320)
 
     -- bag contents -------------------------------------------------------------------
     function v:LoadBags()
@@ -506,6 +746,7 @@ function AF:BuildSellView(p, v)
         self.result = nil
         self.priceDirty = false
         self.suggested = nil
+        self.sug = nil
         self.qty:SetText(tostring(entry.count))
         self.price:SetText("")
         self:Refresh()
@@ -513,19 +754,27 @@ function AF:BuildSellView(p, v)
         M.Search(target, function(res)
             if not self.sel or self.sel.itemID ~= entry.itemID then return end
             self.result = res
-            local lowest = res and M.LowestOther(res.rows)
-            if lowest then
-                self.suggested = M.UndercutPrice(lowest)
-            else
-                -- nobody else is selling it: fall back to TSM's value, then vendor price
-                local ref = AF.TSMMarket(entry.itemID) or (select(11, GetInfo(entry.itemID)) or 0)
-                self.suggested = ref > 0 and M.RoundPrice(ref) or nil
-            end
+            self:ComputeSuggestion()
             if self.suggested and not self.priceDirty then
                 self.price:SetText(GoldText(self.suggested))
             end
             self:Refresh()
         end)
+    end
+
+    -- Works out the suggested price (from the live listings if we have them).
+    function v:ComputeSuggestion()
+        local e = self.sel
+        if not e then return end
+        local lowest = self.result and M.LowestOther(self.result.rows) or nil
+        local ok, sug = pcall(M.SuggestSellPrice, e.itemID, lowest)
+        if ok and sug then
+            self.sug = sug
+            self.suggested = sug.price
+        else
+            self.sug, self.suggested = nil, nil
+            AF:Print("Couldn't work out a suggested price: " .. tostring(sug))
+        end
     end
 
     function v:UpdateInfo()
@@ -536,6 +785,21 @@ function AF:BuildSellView(p, v)
         local qty = math.min(tonumber(self.qty:GetText()) or 0, e.count)
         local price = ParseGold(self.price:GetText())
         local lines = {}
+        local sug = self.sug
+        if sug and sug.price then
+            local head = sug.hold and "|cffff9a33HOLD:|r " or "|cff1eff00Suggested|r "
+            lines[#lines + 1] = head .. AF.FormatMoney(sug.price) .. "  |cffc0c0c0(" .. sug.why .. ")|r"
+            if sug.soldPerDay and sug.soldPerDay > 0 and qty > 0 then
+                local days = qty / (sug.soldPerDay * (AF.settings.sellShare or 0.4))
+                lines[#lines + 1] = string.format("|cffc0c0c0About %s to sell %d at a competitive price (TSM: %.1f sold/day, you get ~%d%%)|r",
+                    days < 1 and "under a day" or (math.floor(days + 0.5) .. " days"), qty, sug.soldPerDay,
+                    math.floor((AF.settings.sellShare or 0.4) * 100 + 0.5))
+            end
+        end
+        if price and sug and sug.floor and price < sug.floor then
+            lines[#lines + 1] = "|cffff4040This price is below your floor (" .. AF.FormatMoney(sug.floor)
+                .. "): you'd lose money or get less than a vendor pays.|r"
+        end
         if qty > 0 and price then
             local gross = price * qty
             lines[#lines + 1] = string.format("Total listing: %s   You receive about %s after the %d%% cut",
@@ -589,19 +853,27 @@ function AF:BuildSellView(p, v)
 
         local e = self.sel
         if not e then
-            self.title:SetText("Select an item")
-            self.market:SetText("Pick something from your bags. The price box is filled with the lowest\nlisting minus your undercut (change the step with /flip set undercut).")
+            FitTitle(self.title, "Select an item")
+            self.market:SetText("Pick something from your bags. The price box is filled with the suggested price:\nan undercut of the cheapest other listing, never below what you paid.")
             self:UpdateInfo()
             return
         end
-        self.title:SetText((ItemInfo(e.itemID)))
+        FitTitle(self.title, (ItemInfo(e.itemID)))
         local parts = {}
         local res = self.result
         if not res then
             parts[#parts + 1] = "Looking up live listings..."
         else
             local lowest = M.LowestOther(res.rows)
-            parts[#parts + 1] = lowest and ("Lowest other listing: " .. AF.FormatMoney(lowest)) or "No other listings."
+            local lowRow
+            for _, r in ipairs(res.rows) do
+                if not r.mine then lowRow = r break end
+            end
+            parts[#parts + 1] = lowest and ("Lowest other listing: " .. AF.FormatMoney(lowest)
+                .. "  |cffc0c0c0(ends in " .. M.TimeLeftText(lowRow) .. ")|r") or "No other listings."
+            if lowRow and (M.TimeLeftMax(lowRow) or 1e9) <= 1800 then
+                parts[#parts + 1] = "|cffffd100The cheapest listing ends within 30 minutes: waiting may get you a better price.|r"
+            end
             if #res.rows > 0 and res.rows[1].mine then parts[#parts + 1] = "You already hold the lowest listing." end
         end
         local m = AF.TSMMarket(e.itemID)
@@ -751,7 +1023,12 @@ function AF:BuildAuctionsView(p, v)
                 if u and u.other then
                     r.cells.other:SetText(AF.FormatMoney(u.other))
                     if u.other < (u.mine or unit) then
-                        r.cells.status:SetText("|cffff4040UNDERCUT|r  suggest " .. AF.FormatMoney(M.UndercutPrice(u.other)))
+                        local sug = M.SuggestSellPrice(a.itemID, u.other)
+                        if sug.hold then
+                            r.cells.status:SetText("|cffff4040UNDERCUT|r  |cffff9a33hold (below your cost)|r")
+                        else
+                            r.cells.status:SetText("|cffff4040UNDERCUT|r  suggest " .. AF.FormatMoney(sug.price))
+                        end
                     else
                         r.cells.status:SetText("|cff1eff00OK|r")
                     end

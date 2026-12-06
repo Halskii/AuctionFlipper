@@ -119,6 +119,18 @@ function AF:FinishScan(byItem, totalListings)
         AF.PushHistory(hist, sum.market, now, self.settings.historySize)
         hist.min = sum.min
         hist.qty = sum.totalQty
+        -- Supply per scan (short ring, keeps the saved file small) so Picks can tell
+        -- when an item is more crowded than usual.
+        hist.q = hist.q or {}
+        hist.q[#hist.q + 1] = sum.totalQty
+        while #hist.q > 7 do table.remove(hist.q, 1) end
+        -- Listings within 5% of the lowest price: a crowd there means undercut wars.
+        local near, cap = 0, sum.min * 1.05
+        for i = 1, #sum.entries do
+            if sum.entries[i].unit > cap then break end
+            near = near + 1
+        end
+        hist.near = near
     end
 
     -- Forget items not seen for 60 days.
@@ -148,6 +160,18 @@ local function TSMValue(source, itemID)
     return nil
 end
 
+AF.TSMValue = TSMValue
+
+-- TSM returns values rounded to whole numbers (they're meant to be copper), so a
+-- sale rate of 0.18 or 0.4 sold per day comes back as 0. TSM's own tooltip asks for
+-- "value * 1000" and divides; we do the same.
+local function TSMRatio(source, itemID)
+    if not source or source == "" then return nil end
+    local v = TSMValue("(" .. source .. ") * 1000", itemID)
+    return v and v / 1000 or nil
+end
+AF.TSMRatio = TSMRatio
+
 function AF.TSMMarket(itemID)
     return TSMValue(AF.settings.tsmSource, itemID)
 end
@@ -158,7 +182,9 @@ function AF:CheckTSM()
         return
     end
     self:Print("TradeSkillMaster found.")
-    for _, key in ipairs({ self.settings.tsmSource, self.settings.tsmSaleSource }) do
+    for _, key in ipairs({ self.settings.tsmSource, self.settings.tsmMinSource,
+        self.settings.tsmSaleSource, self.settings.tsmSoldSource, self.settings.tsmHistSource,
+        self.settings.tsmRecentSource, self.settings.tsmSaleAvgSource }) do
         local ok, valid, err = pcall(TSM_API.IsCustomPriceValid, key)
         print(string.format("  %s: %s", key, (ok and valid) and "valid" or ("NOT valid " .. tostring(err or valid))))
     end
@@ -200,6 +226,8 @@ local function PassesRarity(s, itemID)
     if q > 5 then q = 5 end
     return r[q] ~= false
 end
+AF.PassesRarity = PassesRarity
+AF.IsGear = IsGear
 
 -- Quick mode: deals from TSM's snapshot, no auction house scan ----------------
 -- TSM's desktop app already holds the lowest price (DBMinBuyout) and market
@@ -299,7 +327,7 @@ function AF:Reanalyze()
                     vendor = vendor,
                     tsm = tsm,
                     saleRateFn = s.useTSM and function()
-                        return TSMValue(s.tsmSaleSource, itemID)
+                        return TSMRatio(s.tsmSaleSource, itemID)
                     end or nil,
                 }, s)
                 if deal and PassesRarity(s, itemID) then
@@ -321,7 +349,7 @@ function AF:Reanalyze()
                 local deal = AF.Evaluate(
                     { entries = { { unit = e.lowest, qty = 1 } }, min = e.lowest, totalQty = 1 },
                     { tsm = e.market, samples = 0, saleRateFn = function()
-                        return TSMValue(s.tsmSaleSource, e.id)
+                        return TSMRatio(s.tsmSaleSource, e.id)
                     end },
                     s2)
                 if deal and (s.includeGear or not IsGear(e.id)) and PassesRarity(s, e.id) then
@@ -334,15 +362,20 @@ function AF:Reanalyze()
     end
 
     table.sort(deals, function(a, b) return a.profit > b.profit end)
+    -- Picks scores every candidate, not just the ones shown, so keep the full list.
+    self.allDeals = deals
+    self.dealsStamp = (self.dealsStamp or 0) + 1
     if snap then
-        for i = #deals, 301, -1 do deals[i] = nil end
+        local top = {}
+        for i = 1, math.min(#deals, 300) do top[i] = deals[i] end
+        deals = top
     end
 
     self.deals = deals
     self.pendingItemInfo = pending
     if snap then
         self:SetStatus(string.format(
-            "%d candidates from TSM's snapshot (as fresh as your desktop app's last sync). Click a row to check it live, or Scan AH for live data.",
+            "%d candidates from TSM's snapshot (as of your desktop app's last sync). Click a row to check it live, or Scan AH.",
             #deals))
     elseif scan then
         local msg = string.format("%d deals from last scan (%s ago)",

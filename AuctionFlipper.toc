@@ -11,5 +11,8 @@ Core.lua
 Analysis.lua
 Scanner.lua
 Market.lua
+Risk.lua
 UI.lua
 TradeUI.lua
+Picks.lua
+Buyouts.lua

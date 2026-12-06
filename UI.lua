@@ -81,6 +81,8 @@ end
 
 local VIEWS = {
     { key = "deals",    label = "Deals" },
+    { key = "picks",    label = "Picks" },
+    { key = "buyouts",  label = "Buyouts" },
     { key = "buy",      label = "Buy" },
     { key = "sell",     label = "Sell" },
     { key = "auctions", label = "Auctions" },
@@ -98,7 +100,7 @@ function AF:BuildPanel(parent)
     local prev
     for i, v in ipairs(VIEWS) do
         local b = CreateFrame("Button", nil, p, "UIPanelButtonTemplate")
-        b:SetSize(86, 24)
+        b:SetSize(84, 24)
         if prev then b:SetPoint("LEFT", prev, "RIGHT", 4, 0) else b:SetPoint("TOPLEFT", 8, -8) end
         b:SetText(v.label)
         b:SetScript("OnClick", function() p:ShowView(v.key) end)
@@ -123,9 +125,33 @@ function AF:BuildPanel(parent)
     end)
     p.quickButton = quick
 
+    -- Window size: makes the whole auction house bigger or smaller (saved).
+    local bigger = CreateFrame("Button", nil, p, "UIPanelButtonTemplate")
+    bigger:SetSize(24, 20)
+    bigger:SetPoint("TOPRIGHT", p, "TOPRIGHT", -8, -34) -- status line row, right end
+    bigger:SetText("+")
+    bigger:SetScript("OnClick", function() AF:SetAHScale((AF.settings.ahScale or 1) + 0.05, true) end)
+    local smaller = CreateFrame("Button", nil, p, "UIPanelButtonTemplate")
+    smaller:SetSize(24, 20)
+    smaller:SetPoint("RIGHT", bigger, "LEFT", -2, 0)
+    smaller:SetText("-")
+    smaller:SetScript("OnClick", function() AF:SetAHScale((AF.settings.ahScale or 1) - 0.05, true) end)
+    local sizeLabel = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    sizeLabel:SetPoint("RIGHT", smaller, "LEFT", -4, 0)
+    sizeLabel:SetText("Size")
+    for _, b in ipairs({ bigger, smaller }) do
+        b:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+            GameTooltip:AddLine("Auction house size", 1, 1, 1)
+            GameTooltip:AddLine("Makes the whole auction house window bigger or smaller. Also /flip scale 1.2", 0.8, 0.8, 0.8, true)
+            GameTooltip:Show()
+        end)
+        b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    end
+
     p.status = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     p.status:SetPoint("TOPLEFT", 10, -38)
-    p.status:SetPoint("TOPRIGHT", -10, -38)
+    p.status:SetPoint("TOPRIGHT", -96, -38) -- leaves room for the size buttons
     p.status:SetJustifyH("LEFT")
     p.status:SetWordWrap(false)
     p.status:SetText(self.statusText or "")
@@ -143,9 +169,13 @@ function AF:BuildPanel(parent)
     p.views.deals = p.dealsView
     AF:BuildDealsView(p, p.dealsView)
 
+    p.views.picks = newView()
+    p.views.buyouts = newView()
     p.views.buy = newView()
     p.views.sell = newView()
     p.views.auctions = newView()
+    if AF.BuildPicksView then AF:BuildPicksView(p, p.views.picks) end
+    if AF.BuildBuyoutsView then AF:BuildBuyoutsView(p, p.views.buyouts) end
     if AF.BuildBuyView then AF:BuildBuyView(p, p.views.buy) end
     if AF.BuildSellView then AF:BuildSellView(p, p.views.sell) end
     if AF.BuildAuctionsView then AF:BuildAuctionsView(p, p.views.auctions) end
@@ -312,7 +342,7 @@ function AF:BuildDealsView(p, v)
 
         if #deals > 0 then
             self.footer:SetText(string.format(
-                "Showing %d-%d of %d  (scroll for more)  -  values already net of %d%% AH cut  -  click a row to buy",
+                "Showing %d-%d of %d  (scroll for more)  -  raw price gaps, net of %d%% AH cut  -  Picks applies the safety checks  -  click a row to buy",
                 self.offset + 1, math.min(#deals, self.offset + self.numRows), #deals,
                 (AF.settings.cut or 0) * 100))
         else
@@ -397,14 +427,16 @@ function AF:RefreshUI()
 end
 
 -- Jump to the Buy view for an item (from a deal row).
-function AF:OpenBuy(itemID)
+function AF:OpenBuy(itemID, qty)
     local panel = self.tabPanel
     if not (self.ahOpen and panel and panel:IsShown()) then
         self:Print("Open the auction house (Flipper tab) to buy.")
         return
     end
+    -- remember which list we came from so the Buy view's Back button returns there
+    if panel.currentView and panel.currentView ~= "buy" then self.buyReturn = panel.currentView end
     panel:ShowView("buy")
-    if self.BuyTarget then self:BuyTarget(itemID) end
+    if self.BuyTarget then self:BuyTarget(itemID, qty) end
 end
 
 -- Tab badge: number of your auctions that are currently undercut.
@@ -444,7 +476,26 @@ function AF:CreateWindow()
     panel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -8, 8)
 
     self.window = f
+    self.windowPanel = panel
     return f
+end
+
+-- Opens the Picks view (in the auction house tab, or the standalone window) and
+-- scores the current deals.
+function AF:OpenPicks()
+    local ah = _G.AuctionHouseFrame
+    local panel
+    if ah and ah:IsShown() and self:CreateTab() then
+        if not self.tabPanel:IsShown() then self:ShowTab() end
+        panel = self.tabPanel
+    else
+        local f = self:CreateWindow()
+        f:Show()
+        panel = self.windowPanel
+    end
+    panel:ShowView("picks")
+    self:MaybeAutoQuick()
+    self:SuggestPicks(true)
 end
 
 -- Auction house tab --------------------------------------------------------------
@@ -548,7 +599,24 @@ function AF:ToggleUI()
     if f:IsShown() then f:Hide() else f:Show() end
 end
 
+-- Auction house window size. Scales Blizzard's frame (it grows from its top-left
+-- corner); not changed during combat.
+function AF:ApplyAHScale()
+    local ah = _G.AuctionHouseFrame
+    if not ah or (InCombatLockdown and InCombatLockdown()) then return end
+    pcall(ah.SetScale, ah, self.settings.ahScale or 1)
+end
+
+function AF:SetAHScale(n, quiet)
+    n = math.floor(n * 100 + 0.5) / 100
+    if n < 0.6 then n = 0.6 elseif n > 1.6 then n = 1.6 end
+    self.settings.ahScale = n
+    self:ApplyAHScale()
+    if not quiet then self:Print(string.format("Auction house size: %d%%", n * 100)) end
+end
+
 function AF:OnAuctionHouseShow()
+    self:ApplyAHScale()
     if not self:CreateTab() then return end
     self.Market.OnOpen()
     self:MaybeAutoQuick()
