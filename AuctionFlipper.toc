@@ -1,0 +1,15 @@
+## Interface: 16001
+## Title: Auction Flipper
+## Notes: Scans the auction house, tracks price history and lists items worth flipping for profit. You still click to buy.
+## Author: James Hall
+## Version: 0.1.0
+## SavedVariables: AuctionFlipperDB
+## Category: Economy
+## OptionalDeps: TradeSkillMaster
+
+Core.lua
+Analysis.lua
+Scanner.lua
+Market.lua
+UI.lua
+TradeUI.lua
