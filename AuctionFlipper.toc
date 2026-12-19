@@ -1,18 +1,17 @@
 ## Interface: 16001
 ## Title: Auction Flipper
-## Notes: Scans the auction house, tracks price history and lists items worth flipping for profit. You still click to buy.
+## Notes: Flags auction listings far under an item's usual price, counts the AH cut and deposit in every profit figure, and keeps a scorecard. You still click to buy.
 ## Author: James Hall
-## Version: 0.1.0
+## Version: 0.2.0
 ## SavedVariables: AuctionFlipperDB
 ## Category: Economy
-## OptionalDeps: TradeSkillMaster
 
 Core.lua
-Analysis.lua
-Scanner.lua
+Data.lua
+Reference.lua
 Market.lua
-Risk.lua
+Ledger.lua
+Scanner.lua
 UI.lua
 TradeUI.lua
-Picks.lua
-Buyouts.lua
+Scorecard.lua

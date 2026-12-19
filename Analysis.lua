@@ -34,16 +34,64 @@ function AF.Summarize(entries)
 end
 
 -- Record a scan's market value into an item's history (ring of recent values).
+-- Each item keeps its last market values (hist.v) with the time of each scan
+-- (hist.ts). Values saved before times were recorded only know the newest one's
+-- time (hist.t); the rest count as too old for any data window.
+local function alignTimes(hist, field, times)
+    hist[times] = hist[times] or {}
+    local v, ts = hist[field] or {}, hist[times]
+    if #ts ~= #v then
+        for i = 1, #v do ts[i] = 0 end
+        for i = #v + 1, #ts do ts[i] = nil end
+        if #v > 0 and hist.t then ts[#v] = hist.t end
+    end
+end
+
 function AF.PushHistory(hist, value, now, size)
     hist.v = hist.v or {}
+    alignTimes(hist, "v", "ts")
     hist.v[#hist.v + 1] = value
-    while #hist.v > size do table.remove(hist.v, 1) end
+    hist.ts[#hist.v] = now
+    while #hist.v > size do
+        table.remove(hist.v, 1)
+        table.remove(hist.ts, 1)
+    end
     hist.t = now
 end
 
+-- Supply (listed quantity) per scan, same idea: hist.q with times in hist.qt.
+function AF.PushSupply(hist, qty, now, size)
+    hist.q = hist.q or {}
+    alignTimes(hist, "q", "qt")
+    hist.q[#hist.q + 1] = qty
+    hist.qt[#hist.q] = now
+    while #hist.q > size do
+        table.remove(hist.q, 1)
+        table.remove(hist.qt, 1)
+    end
+end
+
+-- The values from the last `days` days. nil or 60+ = all of them (history is
+-- pruned after 60 days anyway), so the default changes nothing.
+function AF.Recent(hist, field, times, days, now)
+    local v = hist and hist[field]
+    if not v or #v == 0 then return {} end
+    if not days or days >= 60 then return v end
+    alignTimes(hist, field, times)
+    local since = (now or time()) - days * 86400
+    local out = {}
+    for i = 1, #v do
+        if (hist[times][i] or 0) >= since then out[#out + 1] = v[i] end
+    end
+    return out
+end
+
+-- Median market value from your scans inside the data window (/flip set datadays).
 function AF.HistoryValue(hist)
-    if not hist or not hist.v or #hist.v == 0 then return nil, 0 end
-    return AF.Median(hist.v), #hist.v
+    local days = AF.settings and AF.settings.dataDays
+    local v = AF.Recent(hist, "v", "ts", days)
+    if #v == 0 then return nil, 0 end
+    return AF.Median(v), #v
 end
 
 -- Decide whether an item is worth flipping.

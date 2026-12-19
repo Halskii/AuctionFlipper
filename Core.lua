@@ -2,48 +2,44 @@ local ADDON, AF = ...
 _G.AuctionFlipper = AF
 
 AF.name = ADDON
-AF.version = "0.1.0"
+AF.version = "0.2.0"
 
 -- All money values are stored in copper (1g = 10000c).
 AF.defaults = {
     cut = 0.05,             -- auction house cut taken from sales
-    minProfit = 10000,      -- minimum profit per flip, at most (1g); scaled down for small bankrolls
-    minProfitShare = 0.005, -- ...to 0.5% of your capital
-    minProfitFloor = 100,   -- ...but never below 1 silver
-    minUnitProfit = 50,     -- minimum profit per unit to count as a deal (50 copper)
-    steepDrop = 0.20,       -- market this far below its 2-month average = falling, rejected
-    minROI = 0.15,          -- minimum return on investment (15%)
-    minSamples = 3,         -- scans of history needed before trusting a market value
-    maxPrice = 0,           -- skip listings above this unit price (0 = no limit)
-    historySize = 14,       -- scans kept per item
-    includeGear = false,    -- weapons/armor vary by stats, so off by default
-    marketFlips = true,     -- buy below market value, relist higher
-    vendorFlips = true,     -- buy below vendor sell price
-    tooltip = true,         -- add market info to item tooltips
+    -- The buying rule (Reference.lua). Tested on this auction house's own price feed.
+    minDiscount = 0.25,     -- a listing must be this far under the usual price to count
+    holdShare = 0.90,       -- the NEXT listing must still be at least this share of the usual price
+    maxCheap = 3,           -- more listings than this under the usual price = the price is falling
+    minSold = 5,            -- units sold in the last day needed before an item is trusted
+    minProfit = 500,        -- minimum profit per buy after the cut and deposit (5 silver)
+    minROI = 0.15,          -- minimum return on the gold spent (15%)
+    failPosts = 1,          -- failed postings assumed per flip: that many deposits count as a cost
+    maxItemShare = 0.25,    -- one buy may use at most this share of your gold
+    maxDataHours = 3,       -- refuse to call anything a deal when the price file is older than this
+    includeGear = false,    -- weapons/armor: random-stat versions share one price, few listings sell
+    -- Bulk view: stackable trade goods bought as a whole cheap group
+    bulkDiscount = 0.20,    -- the cheapest units must be this far under the usual price
+    bulkShare = 0.10,       -- the cheap group may be at most this share of a day's sales
+    bulkMinSold = 100,      -- units sold in the last day needed before a stackable is trusted
+    bulkAll = false,        -- watch every stackable, not only trade goods
+    -- Resets: buy a thin floor of a stackable and relist it above the usual price
+    resets = false,         -- look for them in the Bulk view
+    resetShare = 0.03,      -- the floor bought may be at most this share of a day's sales
+    resetMax = 0.30,        -- never plan to sell more than this far above the usual price
+    watchMax = 500,         -- most items the live scan cycles through
+    findMinutes = 20,       -- a deal not re-seen for this long is dropped from the list
+    resumeMinutes = 2,      -- reopen the auction house within this long and a running scan carries on (0 = off)
+    maxPrice = 0,           -- hide deals above this buy price (0 = no limit)
+    affordOnly = true,      -- hide deals over your per-buy limit or your gold
+    tooltip = true,         -- add the usual price to item tooltips
     undercut = 100,         -- undercut amount in copper (never more than 1% of the price)
     undercutCheck = true,   -- watch your active auctions for undercuts while the AH is open
     undercutInterval = 60,  -- seconds between undercut checks (while the Flipper tab is open)
     postDuration = 2,       -- 1 = 2h, 2 = 8h, 3 = 24h (Forever's auction lengths)
     autoOpen = false,       -- open the Flipper tab whenever the auction house opens
-    useTSM = true,          -- use TradeSkillMaster prices (needs TSM addon + desktop app)
-    tsmSource = "DBMarket", -- TSM price source used as the market value
-    tsmMinSource = "DBMinBuyout",       -- TSM price source used as "current lowest price" in quick mode
-    tsmMaxItemID = 330000,  -- highest item ID checked by the TSM quick scan
-    tsmSaleSource = "DBRegionSaleRate", -- TSM price source used to check an item actually sells
-    minSaleRate = 0.05,     -- skip market flips whose TSM sale rate is below this (0 = off)
+    alertSound = true,      -- play a sound when the live scan finds a deal
     ahScale = 1,            -- size of the auction house window (1 = normal)
-    affordOnly = true,      -- Picks: apply your gold limits (untick to see what more gold would allow)
-    hideRejected = true,    -- Picks: hide items that fail a safety check
-    -- Capital protection (Picks, Buy view, Buyouts)
-    maxItemShare = 0.20,    -- at most this share of your capital (gold + flip stock at cost) in one item
-    keepLiquid = 0.50,      -- always keep this share of your capital as gold
-    maxDays = 14,           -- reject anything expected to take longer than this to sell
-    targetDays = 3,         -- buy at most this many days of your expected sales
-    sellShare = 0.40,       -- share of an item's daily sales you expect to get (others sell too)
-    tsmSaleAvgSource = "DBRegionSaleAvg", -- TSM price source for what items actually sell for
-    tsmSoldSource = "DBRegionSoldPerDay", -- TSM price source for how many sell per day (Picks)
-    tsmHistSource = "DBHistorical",       -- TSM price source for the long-run average (Picks)
-    tsmRecentSource = "DBRecent",         -- TSM price source for the most recent value (Picks trend)
 }
 
 function AF:Print(...)
@@ -79,17 +75,31 @@ function AF:InitDB()
     end
     -- v4: minimums re-scaled for Forever's economy (most items sell for silver, not gold)
     if db.version < 4 then
-        if db.settings.minProfit == 100000 then db.settings.minProfit = 10000 end
-        if db.settings.minUnitProfit == 1000 then db.settings.minUnitProfit = 50 end
         db.settings.affordOnly = true
         db.version = 4
+    end
+    -- v5: new pricing (hourly price file instead of TSM and scan history). Old tuning
+    -- values and the per-item scan history are dropped; your tab and UI settings stay.
+    if db.version < 5 then
+        local s = db.settings
+        s.minProfit, s.minROI, s.maxItemShare = self.defaults.minProfit, self.defaults.minROI, self.defaults.maxItemShare
+        for _, k in ipairs({ "minProfitShare", "minProfitFloor", "minUnitProfit", "steepDrop", "minSamples",
+            "historySize", "dataDays", "marketFlips", "vendorFlips", "useTSM", "tsmSource", "tsmMinSource",
+            "tsmMaxItemID", "tsmSaleSource", "minSaleRate", "hideRejected", "keepLiquid", "maxDays", "targetDays",
+            "sellShare", "tsmSaleAvgSource", "tsmSoldSource", "tsmHistSource", "tsmRecentSource" }) do
+            s[k] = nil
+        end
+        for _, r in pairs(db.realms or {}) do
+            r.items, r.lastScan = nil, nil
+        end
+        db.version = 5
     end
     -- rarity filter: which item qualities (0 poor .. 5 legendary) are shown
     if type(db.settings.rarity) ~= "table" then db.settings.rarity = {} end
     for q = 0, 5 do
         if db.settings.rarity[q] == nil then db.settings.rarity[q] = true end
     end
-    -- Picks item type filter (all on by default; keys are the group names in Picks.lua)
+    -- item type filter (all on by default; keys match Reference.lua)
     if type(db.settings.itemTypes) ~= "table" then db.settings.itemTypes = {} end
     for _, key in ipairs({ "consumable", "tradegoods", "weapon", "armor", "recipe", "container", "gem", "other" }) do
         if db.settings.itemTypes[key] == nil then db.settings.itemTypes[key] = true end
@@ -99,14 +109,17 @@ function AF:InitDB()
     self.settings = db.settings
 end
 
+-- Everything saved for the auction house you use.
 function AF:RealmData()
     local key = self:RealmKey()
     local r = self.db.realms[key]
     if not r then
-        r = { items = {}, lastScan = 0 }
+        r = {}
         self.db.realms[key] = r
     end
-    r.cost = r.cost or {} -- [itemID] = { qty, total } what you paid for items bought via the tab
+    r.cost = r.cost or {}       -- legacy: what you paid for items bought before v0.2
+    r.deposit = r.deposit or { items = {}, rates = {} } -- deposits the game has quoted us
+    r.ledger = r.ledger or { lots = {}, posts = {}, seen = {}, finds = { found = 0, bought = 0, gone = 0 }, n = 0 }
     return r
 end
 
@@ -166,38 +179,42 @@ end)
 local GOLD = 10000
 local numericSettings = {
     cut = { scale = 0.01, label = "AH cut (%)" },
-    minProfit = { scale = GOLD, label = "min profit per flip (gold); scaled down to 0.5% of your capital, at least 1s" },
-    minUnitProfit = { scale = GOLD, label = "min profit per unit to count as a deal (gold)" },
-    steepDrop = { scale = 0.01, label = "% below its 2-month average that counts as falling" },
-    minROI = { scale = 0.01, label = "min ROI (%)" },
-    minSamples = { scale = 1, label = "min scans of history" },
-    maxPrice = { scale = GOLD, label = "max unit price (gold, 0 = none)" },
-    minSaleRate = { scale = 0.01, label = "min TSM sale rate (%), 0 = off" },
-    tsmMaxItemID = { scale = 1, label = "highest item ID the quick scan checks" },
+    minDiscount = { scale = 0.01, label = "% under the usual price a listing must be" },
+    holdShare = { scale = 0.01, label = "% of the usual price the next listing must still be at" },
+    maxCheap = { scale = 1, label = "most listings allowed under the usual price" },
+    minSold = { scale = 1, label = "units sold in the last day needed to trust an item" },
+    bulkDiscount = { scale = 0.01, label = "Bulk: % under the usual price the cheapest units must be" },
+    bulkShare = { scale = 0.01, label = "Bulk: cheap group may be at most this % of a day's sales" },
+    bulkMinSold = { scale = 1, label = "Bulk: units sold in the last day needed to trust a stackable" },
+    resetShare = { scale = 0.01, label = "Resets: floor bought may be at most this % of a day's sales" },
+    resetMax = { scale = 0.01, label = "Resets: never plan to sell more than this % above the usual price" },
+    minProfit = { scale = GOLD, label = "min profit per buy after cut and deposit (gold)" },
+    minROI = { scale = 0.01, label = "min return on the gold spent (%)" },
+    failPosts = { scale = 1, label = "failed postings assumed per flip (deposits counted as cost)" },
+    maxItemShare = { scale = 0.01, label = "max % of your gold in one buy" },
+    maxDataHours = { scale = 1, label = "price file older than this many hours = no deals" },
+    watchMax = { scale = 1, label = "items the live scan cycles through" },
+    findMinutes = { scale = 1, label = "minutes before an unconfirmed deal is dropped" },
+    resumeMinutes = { scale = 1, label = "minutes a running scan is kept when you close the auction house (0 = off)" },
+    maxPrice = { scale = GOLD, label = "max buy price (gold, 0 = none)" },
     undercut = { scale = 1, label = "undercut amount (copper)" },
     undercutInterval = { scale = 1, label = "seconds between undercut checks" },
-    postDuration = { scale = 1, label = "default post duration: 1=2h 2=8h 3=24h" },
-    maxItemShare = { scale = 0.01, label = "max % of your capital in one item" },
-    keepLiquid = { scale = 0.01, label = "% of your capital always kept as gold" },
-    maxDays = { scale = 1, label = "reject items slower than this many days to sell" },
-    targetDays = { scale = 1, label = "buy at most this many days of your sales" },
-    sellShare = { scale = 0.01, label = "% of an item's daily sales you expect to get" },
+    postDuration = { scale = 1, label = "post duration used for deposits and posting: 1=2h 2=8h 3=24h" },
 }
-local boolSettings = { "includeGear", "marketFlips", "vendorFlips", "tooltip", "useTSM", "autoOpen", "undercutCheck",
-    "hideRejected", "affordOnly" }
-local stringSettings = { "tsmSource", "tsmSaleSource", "tsmMinSource", "tsmSoldSource", "tsmHistSource", "tsmRecentSource",
-    "tsmSaleAvgSource" }
+local boolSettings = { "includeGear", "bulkAll", "resets", "tooltip", "autoOpen", "undercutCheck", "affordOnly",
+    "alertSound" }
 
 local function ShowConfig()
     local s = AF.settings
     AF:Print("Settings:")
-    for key, info in pairs(numericSettings) do
-        print(string.format("  %s = %s   (%s)", key, tostring(s[key] / info.scale), info.label))
+    local keys = {}
+    for key in pairs(numericSettings) do keys[#keys + 1] = key end
+    table.sort(keys)
+    for _, key in ipairs(keys) do
+        local info = numericSettings[key]
+        print(string.format("  %s = %s   (%s)", key, tostring((s[key] or 0) / info.scale), info.label))
     end
     for _, key in ipairs(boolSettings) do
-        print(string.format("  %s = %s", key, tostring(s[key])))
-    end
-    for _, key in ipairs(stringSettings) do
         print(string.format("  %s = %s", key, tostring(s[key])))
     end
     print("  Change with: /flip set <name> <value>")
@@ -206,15 +223,18 @@ end
 local function ShowHelp()
     AF:Print("Commands:")
     print("  /flip            open/close the Flipper tab (or a window if the AH is closed)")
-    print("  /flip picks      suggested flips, ranked by sell speed, price stability, supply and margin")
-    print("  /flip scan       full auction house scan (auction house must be open)")
+    print("  /flip live       start or stop the live scan (auction house must be open)")
+    print("  /flip bulk       open the Bulk view (cheap groups of trade goods)")
+    print("  /flip scan       one full auction house scan (the game allows one every 15 minutes)")
+    print("  /flip why <item> why an item is or isn't a deal right now (shift-click the item after typing /flip why)")
+    print("  /flip data       how old the price file is and what it holds")
+    print("  /flip deposit    what the addon knows about listing deposits")
+    print("  /flip score      open the scorecard")
+    print("  /flip score reset   clear the scorecard")
+    print("  /flip check      check your active auctions for undercuts now")
     print("  /flip scale 1.2  make the auction house window bigger (0.6 to 1.6, 1 = normal)")
     print("  /flip config     show settings")
-    print("  /flip check      check your active auctions for undercuts now")
-    print("  /flip quick      instant deal list from TSM's data (no auction house scan needed)")
-    print("  /flip tsm        check the TradeSkillMaster connection")
     print("  /flip set <name> <value>   change a setting")
-    print("  /flip reset      wipe price history for this realm")
 end
 
 SLASH_AUCTIONFLIPPER1 = "/flip"
@@ -226,10 +246,26 @@ SlashCmdList["AUCTIONFLIPPER"] = function(raw)
     local _, rawRest = raw:match("^(%S+)%s*(.*)$") -- same text, original case
     if not cmd or cmd == "" or cmd == "show" or cmd == "toggle" then
         AF:ToggleUI()
-    elseif cmd == "picks" or cmd == "suggest" then
-        AF:OpenPicks()
+    elseif cmd == "live" then
+        AF:ToggleLive()
+    elseif cmd == "bulk" then
+        AF:OpenView("bulk")
+    elseif cmd == "why" then
+        AF:Why(rawRest)
     elseif cmd == "scan" then
         AF:StartScan()
+    elseif cmd == "data" then
+        AF.Ref.PrintData()
+    elseif cmd == "deposit" then
+        AF.Ref.PrintDeposit()
+    elseif cmd == "score" or cmd == "scorecard" then
+        if rest == "reset" then
+            AF.Ledger.Reset()
+            AF:Print("Scorecard cleared.")
+            if AF.RefreshUI then AF:RefreshUI() end
+        else
+            AF:OpenView("scorecard")
+        end
     elseif cmd == "scale" then
         local n = tonumber(rest)
         if not n then
@@ -239,12 +275,8 @@ SlashCmdList["AUCTIONFLIPPER"] = function(raw)
         end
     elseif cmd == "config" then
         ShowConfig()
-    elseif cmd == "tsm" then
-        AF:CheckTSM()
     elseif cmd == "check" then
         AF.Market.CheckUndercuts(true)
-    elseif cmd == "quick" then
-        AF:QuickScan(true)
     elseif cmd == "set" then
         local key, value
         for k in pairs(numericSettings) do
@@ -253,38 +285,21 @@ SlashCmdList["AUCTIONFLIPPER"] = function(raw)
         for _, k in ipairs(boolSettings) do
             if rest:match("^" .. k:lower() .. "%s") then key = k end
         end
-        for _, k in ipairs(stringSettings) do
-            if rest:match("^" .. k:lower() .. "%s") then key = k end
-        end
         if not key then
             AF:Print("Unknown setting. Try /flip config")
             return
         end
         value = rawRest:match("^%S+%s+(%S+)$")
         if not value then AF:Print("Missing value") return end
-        if tContains(stringSettings, key) then
-            AF.settings[key] = value
-        elseif numericSettings[key] then
+        if numericSettings[key] then
             local n = tonumber(value)
             if not n then AF:Print("Value must be a number") return end
             AF.settings[key] = n * numericSettings[key].scale
         else
             AF.settings[key] = (value == "true" or value == "on" or value == "1" or value == "yes")
         end
-        AF:Print(key .. " updated. Re-analyzing last scan.")
-        if AF.lastScan then
-            for _, a in pairs(AF.lastScan.agg) do a.tsm = nil end -- TSM source may have changed
-        end
+        AF:Print(key .. " updated.")
         if AF.Reanalyze then AF:Reanalyze() end
-    elseif cmd == "reset" then
-        AF:RealmData().items = {}
-        AF.deals = {}
-        AF.allDeals = {}
-        AF.picks = nil
-        AF.picksAll = nil
-        AF.lastScan = nil
-        if AF.RefreshUI then AF:RefreshUI() end
-        AF:Print("Price history cleared for this realm.")
     else
         ShowHelp()
     end

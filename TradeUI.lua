@@ -9,6 +9,24 @@ local M = AF.Market
 local GetInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
 local ROW_H = 22
 
+-- Lists build only as many rows as fit between `top` (px below the view's top) and
+-- `bottom` (px above its bottom), creating them on demand with make(i). The rest
+-- of the list is reached with the mouse wheel.
+local function FitRows(v, top, bottom, make)
+    local n = math.floor(((v:GetHeight() or 0) - top - bottom) / ROW_H)
+    if n < 1 then n = 1 end
+    for i = #v.rows + 1, n do v.rows[i] = make(i) end
+    v.numRows = n
+    return n
+end
+
+-- "Listings 1-12 of 48  (scroll for more)"
+local function ScrollText(what, offset, shown, total)
+    if total == 0 then return "" end
+    if total <= shown then return string.format("%s: %d", what, total) end
+    return string.format("%s %d-%d of %d  (scroll for more)", what, offset + 1, math.min(total, offset + shown), total)
+end
+
 -- Small helpers ------------------------------------------------------------------
 
 local function MakeButton(parent, text, w, h, onClick)
@@ -143,15 +161,62 @@ function AF:BuildBuyView(p, v)
     v.estimate = MakeLabel(v, "GameFontHighlight")
     v.estimate:SetPoint("LEFT", v.refreshBtn, "RIGHT", 14, 0)
 
-    v.buyBtn = MakeButton(v, "Buy...", 90, 24, function()
+    -- One button, one spot: "Buy..." arms the purchase and shows what it will cost, then the
+    -- same button confirms it. With several listings picked it confirms them one per click
+    -- (the game takes one purchase per real click), so the mouse never has to move.
+    v.buyBtn = MakeButton(v, "Buy...", 124, 24, function()
+        local pend = M.pending
+        if pend and pend.state == "ready" then
+            -- a double-click on "Buy..." must not also confirm
+            if GetTime() - (pend.readyAt or 0) < 0.4 then return end
+            M.ConfirmPurchase()
+            return
+        end
         local res = v.result
         if not res then return end
         if res.commodity then
             M.BeginPurchase(res, tonumber(v.qty:GetText()) or 1)
-        else
-            local row = res.rows[v.selected or v:FirstOther() or 0]
-            if row and not row.mine then M.BeginPurchase(res, 1, row) end
+            return
         end
+        local rows = v:PickedRows()
+        if #rows == 0 then
+            local row = res.rows[v:FirstOther() or 0]
+            if row then rows = { row } end
+        end
+        if #rows == 0 then return end
+        if GetTime() - (v.resultAt or 0) <= 15 then
+            M.BeginPurchase(res, 1, nil, rows)
+            return
+        end
+        -- The list has been on screen a while: listings come and go, and a bid on one that
+        -- has gone just fails. Reload it first and carry on with the same listings.
+        local wanted, single = {}, (#rows == 1) and rows[1].price or nil
+        for _, r in ipairs(rows) do wanted[r.auctionID or false] = true end
+        v:Lookup(function()
+            local fresh = v.result
+            local still = {}
+            for _, r in ipairs(fresh and fresh.rows or {}) do
+                if not r.mine and wanted[r.auctionID or false] then still[#still + 1] = r end
+            end
+            if #still == 0 and single then
+                -- the same listing can come back under a new id: take the first at that price
+                for _, r in ipairs(fresh and fresh.rows or {}) do
+                    if not r.mine and r.price == single then still[1] = r break end
+                end
+            end
+            if #still == 0 then
+                AF:Print(#rows == 1 and "That listing is gone. The list has been refreshed."
+                    or "Those listings are gone. The list has been refreshed.")
+                return
+            end
+            if #still < #rows then
+                AF:Print(string.format("%d of the %d listings you picked are gone.", #rows - #still, #rows))
+            end
+            v.picked = {}
+            for _, r in ipairs(still) do v.picked[r] = true end
+            M.BeginPurchase(fresh, 1, nil, still)
+            v:Refresh()
+        end)
     end)
     v.buyBtn:SetPoint("TOPRIGHT", -12, -58)
 
@@ -205,7 +270,8 @@ function AF:BuildBuyView(p, v)
     v.timing:SetWordWrap(false)
 
     v.rows = {}
-    for i = 1, BUY_ROWS do
+    v.offset = 0
+    local function makeRow(i)
         local r = CreateFrame("Button", nil, v)
         r:SetHeight(ROW_H)
         r:SetPoint("TOPLEFT", 12, -156 - (i - 1) * ROW_H)
@@ -228,9 +294,37 @@ function AF:BuildBuyView(p, v)
         r.time:SetWidth(60)
         r.note = MakeLabel(r, "GameFontHighlightSmall", "LEFT")
         r.note:SetPoint("LEFT", r.time, "RIGHT", 14, 0)
+        -- Single items: press on a listing and drag over others to pick several. Shift-click
+        -- picks everything from the last pick to here, ctrl-click adds or removes one.
+        r:SetScript("OnMouseDown", function(btn, button)
+            local row = btn.data
+            if button ~= "LeftButton" or not row or row.mine then return end
+            if not v.result or v.result.commodity or M.pending then return end
+            if IsShiftKeyDown() and v.anchor then
+                v:PickRange(v.anchor, btn.index)
+            elseif IsControlKeyDown() then
+                v.picked[row] = (not v.picked[row]) or nil
+                v.anchor = btn.index
+            else
+                v.anchor = btn.index
+                v:PickRange(btn.index, btn.index)
+                v.dragging = true
+            end
+            v:Refresh()
+        end)
+        r:SetScript("OnEnter", function(btn)
+            if not v.dragging then return end
+            if not IsMouseButtonDown("LeftButton") then v.dragging = false return end
+            if btn.data and v.anchor then
+                v:PickRange(v.anchor, btn.index)
+                v:Refresh()
+            end
+        end)
+        r:SetScript("OnMouseUp", function() v.dragging = false end)
         r:SetScript("OnClick", function(btn)
             local row = btn.data
             if not row or row.mine then return end
+            if not (v.result and v.result.commodity) then return end -- single items: handled on mouse down
             if v.result and v.result.commodity then
                 -- buy everything up to and including this listing
                 local total = 0
@@ -244,9 +338,19 @@ function AF:BuildBuyView(p, v)
             end
             v:Refresh()
         end)
-        r.index = i
-        v.rows[i] = r
+        return r
     end
+
+    v.footer = MakeLabel(v, "GameFontNormalSmall")
+    v.footer:SetPoint("BOTTOMLEFT", 12, 6)
+    v:EnableMouseWheel(true)
+    v:SetScript("OnMouseWheel", function(self, delta)
+        local total = self.result and #self.result.rows or 0
+        local max = math.max(0, total - (self.numRows or 1))
+        self.offset = math.min(max, math.max(0, self.offset - delta * 3))
+        self:Refresh()
+    end)
+    v:SetScript("OnSizeChanged", function(self) if self:IsVisible() then self:Refresh() end end)
 
     function v:FirstOther()
         for i, r in ipairs(self.result and self.result.rows or {}) do
@@ -254,39 +358,72 @@ function AF:BuildBuyView(p, v)
         end
     end
 
-    -- Runs the safety checks (AF.Assess) on the live listings.
+    -- Which listings are picked (single items only). v.picked is keyed by the row itself,
+    -- so scrolling doesn't disturb it; v.selected stays the first of them.
+    v.picked = {}
+    function v:PickRange(a, b)
+        if a > b then a, b = b, a end
+        self.picked = {}
+        local rows = self.result and self.result.rows or {}
+        for i = a, b do
+            local row = rows[i]
+            if row and not row.mine then self.picked[row] = true end
+        end
+        self.selected = nil
+        for i, row in ipairs(rows) do
+            if self.picked[row] then self.selected = i break end
+        end
+    end
+    function v:SelectOnly(index)
+        self.picked = {}
+        self.selected = index
+        self.anchor = index
+        local row = index and self.result and self.result.rows[index]
+        if row then self.picked[row] = true end
+    end
+    -- cheapest first, as listed
+    function v:PickedRows()
+        local out = {}
+        for _, row in ipairs(self.result and self.result.rows or {}) do
+            if self.picked[row] and not row.mine then out[#out + 1] = row end
+        end
+        return out
+    end
+
+    -- Runs the buying rule (AF.Evaluate) on the live listings. The verdict is also what
+    -- the scorecard records as "the plan" if you buy.
     function v:Assess()
         local res = self.result
         if not res or not self.target then self.assess = nil return end
-        local entries = {}
-        for _, r in ipairs(res.rows) do
-            if not r.mine then
-                local unit = res.commodity and r.price or (r.price / math.max(1, r.qty))
-                entries[#entries + 1] = { unit = unit, qty = r.qty }
-            end
+        local a = AF:Consider(self.target, AF.Ref.Entries(res), "live")
+        a.at = time()
+        AF.lastVerdict = AF.lastVerdict or {}
+        AF.lastVerdict[self.target] = a
+        self.assess = a
+        if AF.findsDirty then
+            -- keep the Deals list in step, without redrawing this view from inside itself
+            C_Timer.After(0, function() if AF.findsDirty then AF:Reanalyze() end end)
         end
-        table.sort(entries, function(x, y) return x.unit < y.unit end)
-        local kind = "market"
-        for _, d in ipairs(AF.allDeals or {}) do
-            if d.itemID == self.target then kind = d.kind break end
-        end
-        self.assess = AF:Judge(self.target, kind, { entries = entries, scan = AF.lastScan })
     end
 
     -- the quantity the safety checks allow, from the live listings
     function v:FillProfitable()
         local a = self.assess
-        if not a then return end
+        if not a or a.rejected then return end
         if self.result and self.result.commodity then
             if (a.qty or 0) > 0 then self.qty:SetText(tostring(a.qty)) end
         else
             -- single items: select the cheapest listing under the safe price
-            self.selected = nil
+            self:SelectOnly(nil)
             for i, r in ipairs(self.result and self.result.rows or {}) do
-                if not r.mine and a.cutoff and r.price / math.max(1, r.qty) <= a.cutoff then
-                    self.selected = i
+                if not r.mine and a.cutoff and r.price <= a.cutoff then
+                    self:SelectOnly(i)
                     break
                 end
+            end
+            local n = self.numRows or 1
+            if self.selected and (self.selected <= self.offset or self.selected > self.offset + n) then
+                self.offset = self.selected - 1
             end
         end
         self:Refresh()
@@ -300,11 +437,11 @@ function AF:BuildBuyView(p, v)
         if not res then return "" end
         local a = self.assess
         local low = (a and a.cutoff and a.cutoff > 0) and a.cutoff or 0
-        local high = (a and a.exit) or AF.TSMMarket(self.target)
+        local high = (a and a.exit) or AF.Ref.Price(self.target)
         if not high then return "" end
         local soon, mid, later, unknown = 0, 0, 0, 0
         for _, r in ipairs(res.rows) do
-            local unit = res.commodity and r.price or (r.price / math.max(1, r.qty))
+            local unit = r.price
             if not r.mine and unit > low and unit <= high then
                 local left = M.TimeLeftMax(r)
                 if not left then unknown = unknown + r.qty
@@ -336,34 +473,47 @@ function AF:BuildBuyView(p, v)
         if a.rejected then
             local t = {}
             for _, x in ipairs(a.vetoes) do t[#t + 1] = x.text end
-            return "|cffff4040NOT A SAFE BUY:|r " .. table.concat(t, "; ")
+            return "|cffff4040NOT A BUY:|r " .. table.concat(t, "; ")
         end
-        local days
-        if a.days == 0 then days = "sells to a vendor"
-        elseif not a.days then days = "time to sell unknown"
-        elseif a.days < 1 then days = "under a day to sell"
-        else days = string.format("about %d days to sell", math.floor(a.days + 0.5)) end
-        return string.format(
-            "|cff1eff00SAFE:|r buy up to %d (limited by %s) for %s  -  resell around %s (%s)  -  needs %d%% ROI, gets %d%%  -  %s  -  expected profit %s",
-            a.qty, a.limit or "?", AF.FormatMoney(a.cost), AF.FormatMoney(a.exit), a.exitSource or "?",
-            math.floor((a.req or 0) * 100 + 0.5), math.floor((a.roi or 0) * 100 + 0.5), days, AF.FormatMoney(a.profit))
+        local head = "|cff1eff00BUY the cheapest:|r "
+        if a.overBudget then
+            head = "|cffff9a33OVER YOUR LIMIT|r (" .. a.budget[1].text .. "): "
+        end
+        local s = AF.settings
+        if a.reset then
+            if not a.overBudget then head = "|cffffd100RESET, a bet not a bargain - buy all " .. a.qty .. " up to " .. AF.FormatMoney(a.top) .. ":|r " end
+            return head .. string.format(
+                "%s (%s each on average), relist at %s each, %d%% over the usual %s  -  if it all sells: %s (%d%%) after the cut and deposit  -  if it goes back at the usual price: %s  -  %d sold in the last day",
+                AF.FormatMoney(a.cost), AF.FormatMoney(a.buy), AF.FormatMoney(a.exit), math.floor((a.raise or 0) * 100 + 0.5),
+                AF.FormatMoney(a.ref), AF.FormatMoney(a.profit), math.floor((a.roi or 0) * 100 + 0.5),
+                AF.FormatMoney(a.worst or 0), a.sold or 0)
+        end
+        if a.bulk then
+            if not a.overBudget then head = "|cff1eff00BUY ALL " .. a.qty .. " under the usual price:|r " end
+            return head .. string.format(
+                "%s (%s each on average, up to %s), relist at %s each (next listing %s, usual %s)  -  less the %d%% cut and %s for %d lost deposit%s: profit %s, %d%% return  -  %d sold in the last day",
+                AF.FormatMoney(a.cost), AF.FormatMoney(a.buy), AF.FormatMoney(a.top or a.buy), AF.FormatMoney(a.exit),
+                AF.FormatMoney(a.next), AF.FormatMoney(a.ref), math.floor((s.cut or 0.05) * 100 + 0.5),
+                AF.FormatMoney(a.depositCost * a.qty), s.failPosts or 1, (s.failPosts or 1) == 1 and "" or "s",
+                AF.FormatMoney(a.profit), math.floor((a.roi or 0) * 100 + 0.5), a.sold or 0)
+        end
+        return head .. string.format(
+            "%s, relist at %s (next listing %s, usual %s)  -  less the %d%% cut and %s for %d lost deposit%s: profit %s, %d%% return  -  %d sold in the last day",
+            AF.FormatMoney(a.cost), AF.FormatMoney(a.exit), AF.FormatMoney(a.next), AF.FormatMoney(a.ref),
+            math.floor((s.cut or 0.05) * 100 + 0.5), AF.FormatMoney(a.depositCost), s.failPosts or 1,
+            (s.failPosts or 1) == 1 and "" or "s", AF.FormatMoney(a.profit), math.floor((a.roi or 0) * 100 + 0.5),
+            a.sold or 0)
     end
 
-    -- The price at which a flip still earns the configured ROI (same rule as FillProfitable).
+    -- The highest unit price the rule would still buy at.
     function v:FlipCutoff()
-        if self.assess and self.assess.cutoff and self.assess.cutoff > 0 then return self.assess.cutoff end
-        local market = AF.TSMMarket(self.target)
-        local deal
-        for _, d in ipairs(AF.deals or {}) do
-            if d.itemID == self.target then deal = d break end
-        end
-        local net = (deal and deal.net) or (market and market * (1 - AF.settings.cut))
-        if not net then return nil end
-        return net / (1 + AF.settings.minROI)
+        local a = self.assess
+        if a and not a.rejected and a.cutoff and a.cutoff > 0 then return a.cutoff end
+        return nil
     end
 
     -- Summary of the live listings: how deep the market is, how the cheapest price
-    -- compares with the live market and with TSM, and how much is under the cutoff.
+    -- compares with the rest of the listings and the usual price, and how much is under the cutoff.
     function v:VerifyText()
         local res = self.result
         if not res then return self.loading and "|cff808080checking live listings...|r" or "" end
@@ -392,11 +542,11 @@ function AF:BuildBuyView(p, v)
         bits[#bits + 1] = "lowest " .. AF.FormatMoney(lowest)
         bits[#bits + 1] = "live market " .. AF.FormatMoney(live)
 
-        local market = AF.TSMMarket(self.target)
+        local market = AF.Ref.Price(self.target)
         if market and market > 0 then
             local diff = (lowest / market - 1) * 100
             local tone = diff <= -15 and "|cff1eff00" or (diff <= 5 and "|cffffd100" or "|cffff9a33")
-            bits[#bits + 1] = string.format("%slowest is %d%% %s TSM market (%s)|r", tone,
+            bits[#bits + 1] = string.format("%slowest is %d%% %s the usual price (%s)|r", tone,
                 math.floor(math.abs(diff) + 0.5), diff < 0 and "below" or "above", AF.FormatMoney(market))
         end
         if live > lowest * 1.5 then
@@ -416,15 +566,24 @@ function AF:BuildBuyView(p, v)
         return table.concat(bits, "  |cff808080-|r  ")
     end
 
-    function v:Lookup()
+    -- after (optional): called once the fresh listings are on screen
+    function v:Lookup(after)
         if not self.target or not AF.ahOpen then return end
         self.loading = true
         self:Refresh()
-        M.Search(self.target, function(res)
+        local target = self.target
+        M.Search(target, function(res)
+            if self.target ~= target then return end -- you moved on to another item
             self.loading = false
             self.result = res
-            self.selected = nil
+            self.resultAt = GetTime()
+            self:SelectOnly(nil)
             self:Assess()
+            if after then
+                self:Refresh()
+                after()
+                return
+            end
             if self.autoFill then
                 self.autoFill = false
                 if self.assess and not self.assess.rejected then self:FillProfitable() return end
@@ -445,8 +604,15 @@ function AF:BuildBuyView(p, v)
                 self.estimate:SetText(string.format("%d for about %s", qty, AF.FormatMoney(cost)))
             end
         else
-            local row = res.rows[self.selected or self:FirstOther() or 0]
-            self.estimate:SetText(row and ("1 for " .. AF.FormatMoney(row.price)) or "")
+            local picked = self:PickedRows()
+            if #picked > 1 then
+                local sum = 0
+                for _, r in ipairs(picked) do sum = sum + r.price end
+                self.estimate:SetText(string.format("%d listings for %s", #picked, AF.FormatMoney(sum)))
+            else
+                local row = picked[1] or res.rows[self:FirstOther() or 0]
+                self.estimate:SetText(row and ("1 for " .. AF.FormatMoney(row.price)) or "")
+            end
         end
     end
 
@@ -455,20 +621,48 @@ function AF:BuildBuyView(p, v)
         local bar = self.bar
         self.verdict:SetShown(not pend)
         self.timing:SetShown(not pend)
-        if not pend then bar:Hide() return end
+        if not pend then
+            bar:Hide()
+            self:UpdateSendState()
+            return
+        end
         bar:Show()
         bar.confirm:SetShown(pend.state == "ready")
+        self:UpdateSendState()
         bar.cancel:SetText((pend.state == "done" or pend.state == "failed") and "Close" or "Cancel")
         local name = select(4, ItemInfo(pend.itemID))
         if pend.state == "pricing" then
             bar.text:SetText("Getting a firm price...")
+        elseif pend.state == "ready" and pend.batch then
+            local a = self.assess
+            local text = string.format("Buying %d listings of %s for %s in all, one click each: next is %s (%d of %d)",
+                pend.count, name, AF.FormatMoney(pend.batchTotal), AF.FormatMoney(pend.total), pend.index, pend.count)
+            if a and a.exit then
+                local profit = 0
+                for _, b in ipairs(pend.batch) do
+                    profit = profit + a.exit * (1 - AF.settings.cut) - (a.depositCost or 0) - b.price
+                end
+                text = text .. string.format("  -  est. profit %s if all resell at %s", AF.FormatMoney(profit), AF.FormatMoney(a.exit))
+            end
+            local over = 0
+            for _, b in ipairs(pend.batch) do
+                if a and a.cutoff and b.price > a.cutoff then over = over + 1 end
+            end
+            if a and a.rejected then
+                text = "|cffff4040NOT RECOMMENDED|r " .. text
+            elseif over > 0 then
+                text = string.format("|cffff9a33%d ABOVE THE RULE'S BUY PRICE|r (%s) ", over, AF.FormatMoney(a.cutoff)) .. text
+            elseif pend.count > 1 and a and not a.bulk then
+                text = "|cffff9a33SEVERAL COPIES|r (the rule was tested buying one) " .. text
+            end
+            bar.text:SetText(text)
         elseif pend.state == "ready" then
             local text = string.format("Buy %dx %s for %s total (%s each)", pend.qty, name,
                 AF.FormatMoney(pend.total), AF.FormatMoney(pend.unit))
-            local market = AF.TSMMarket(pend.itemID)
-            if market then
-                local profit = market * (1 - AF.settings.cut) * pend.qty - pend.total
-                text = text .. string.format("  -  est. profit %s", AF.FormatMoney(profit))
+            local a0 = self.assess
+            if a0 and a0.exit and pend.itemID == self.target then
+                local profit = (a0.exit * (1 - AF.settings.cut) - (a0.depositCost or 0)) * pend.qty - pend.total
+                text = text .. string.format("  -  est. profit %s after cut and deposit", AF.FormatMoney(profit))
             end
             local res = self.result
             if res and res.commodity then
@@ -481,27 +675,73 @@ function AF:BuildBuyView(p, v)
             local unit = pend.unit or (pend.total and pend.qty and pend.qty > 0 and pend.total / pend.qty)
             if a and (a.rejected or pend.qty > (a.qty or 0) or (unit and a.cutoff and unit > a.cutoff)) then
                 text = "|cffff4040NOT RECOMMENDED|r " .. text
+            elseif a and a.bulk and pend.qty < (a.qty or 0) then
+                -- part of a cheap group: the rest stays listed in front of yours
+                text = string.format("|cffff9a33PARTIAL|r (the %d cheaper units you leave will sit under your listing) ",
+                    a.qty - pend.qty) .. text
+            elseif a and a.overBudget then
+                text = "|cffff9a33OVER YOUR LIMIT|r " .. text
             end
             bar.text:SetText(text)
         elseif pend.state == "sent" then
-            bar.text:SetText("Purchase sent...")
+            bar.text:SetText(pend.batch and string.format("Purchase sent... (%d of %d)", pend.index, pend.count)
+                or "Purchase sent...")
         elseif pend.state == "done" then
-            bar.text:SetText("|cff1eff00Purchased.|r")
+            bar.text:SetText(pend.batch and string.format("|cff1eff00Purchased %d of %d for %s.|r%s", pend.bought, pend.count,
+                AF.FormatMoney(pend.spent), pend.missed > 0 and ("  " .. pend.missed .. " had already sold.") or "")
+                or "|cff1eff00Purchased.|r")
         else
-            bar.text:SetText("|cffff4040Purchase failed.|r")
+            bar.text:SetText("|cffff4040" .. (pend.why or "Purchase failed.") .. "|r")
         end
     end
+
+    -- Confirm (and Buy, for stackables) send a request to the game, which drops it without
+    -- a word if another request is still in flight. So those buttons are only live while
+    -- the game is ready; that is usually a fraction of a second.
+    function v:UpdateSendState()
+        local can = M.CanSend()
+        local pend = M.pending
+        if pend and pend.state == "ready" then
+            self.bar.confirm:SetEnabled(can)
+            self.bar.confirm:SetText(can and "Confirm purchase" or "One moment...")
+            -- the Buy button is the confirm button too, so the mouse can stay where it is
+            self.buyBtn:SetText(pend.batch and string.format("Confirm %d of %d", pend.index, pend.count) or "Confirm")
+            self.buyBtn:SetEnabled(can)
+            return
+        end
+        local res = self.result
+        local base = res ~= nil and #res.rows > 0 and not self.loading
+        local picked = (res and not res.commodity) and #self:PickedRows() or 0
+        self.buyBtn:SetText(picked > 1 and ("Buy " .. picked .. "...") or "Buy...")
+        if res and res.commodity then base = base and can end
+        self.buyBtn:SetEnabled(base and not (pend and (pend.state == "pricing" or pend.state == "sent")))
+    end
+    local sinceCheck = 0
+    v:SetScript("OnUpdate", function(self, elapsed)
+        sinceCheck = sinceCheck + (elapsed or 0)
+        if sinceCheck < 0.1 then return end
+        sinceCheck = 0
+        if self.dragging and not IsMouseButtonDown("LeftButton") then self.dragging = false end
+        if self.target then self:UpdateSendState() end
+    end)
+    -- Leaving the view with a purchase still waiting for Confirm cancels it, so it can't
+    -- sit there holding everything else up.
+    v:SetScript("OnHide", function()
+        local pend = M.pending
+        if pend and (pend.state == "ready" or pend.state == "pricing") then M.CancelPurchase() end
+    end)
 
     function v:Refresh()
         if NeedsAH(self, "Open the auction house to buy.") then return end
         if not self.target then
             self.title:SetText("Pick an item")
-            self.sub:SetText("Click a row in Deals, Picks or Buyouts to look up its live listings here.")
+            self.sub:SetText("Click a row in Deals to look up its live listings here.")
             self.verify:SetText("")
             self.verdict:SetText("")
             self.timing:SetText("")
             self.icon:SetTexture(134400)
             for _, r in ipairs(self.rows) do r:Hide() end
+            self.footer:SetText("")
             self.estimate:SetText("")
             self.buyBtn:Disable()
             self:UpdatePurchase()
@@ -511,10 +751,14 @@ function AF:BuildBuyView(p, v)
         FitTitle(self.title, colored, "GameFontNormalSmall")
         self.icon:SetTexture(icon)
 
-        local market = AF.TSMMarket(self.target)
+        local d = AF.Ref.Get(self.target)
         local parts = {}
         if self.loading then parts[#parts + 1] = "looking up live listings..." end
-        if market then parts[#parts + 1] = "TSM market " .. AF.FormatMoney(market) end
+        if d then
+            parts[#parts + 1] = "usual price " .. AF.FormatMoney(d.ref) .. (d.stable and "" or " |cffff9a33(moving)|r")
+            if (d.paid or 0) > 0 then parts[#parts + 1] = "buyers paid " .. AF.FormatMoney(d.paid) end
+            parts[#parts + 1] = (d.sold or 0) .. " sold in the last day"
+        end
         local be = M.BreakEven(self.target)
         if be then parts[#parts + 1] = "your break-even " .. AF.FormatMoney(be) end
         self.sub:SetText(table.concat(parts, "   "))
@@ -525,10 +769,21 @@ function AF:BuildBuyView(p, v)
         self.timing:SetShown(not M.pending)
 
         local res = self.result
+        local n = FitRows(self, 156, 22, makeRow)
+        local total = res and #res.rows or 0
+        local maxOff = math.max(0, total - n)
+        if self.offset > maxOff then self.offset = maxOff end
+        -- running total includes the listings scrolled past
         local cum = 0
+        for k = 1, self.offset do
+            local row = res.rows[k]
+            if row and not row.mine then cum = cum + row.qty * row.price end
+        end
         for i, r in ipairs(self.rows) do
-            local row = res and res.rows[i]
+            local idx = self.offset + i
+            local row = (i <= n and res) and res.rows[idx] or nil
             r.data = row
+            r.index = idx
             if row then
                 r.price:SetText(AF.FormatMoney(row.price))
                 r.qty:SetText(tostring(row.qty))
@@ -536,16 +791,25 @@ function AF:BuildBuyView(p, v)
                 local tcol = (left and left <= 1800) and "|cffff9a33" or ((left and left <= 7200) and "|cffffd100" or "|cffc0c0c0")
                 r.time:SetText(tcol .. M.TimeLeftText(row) .. "|r")
                 if not row.mine then cum = cum + row.qty * row.price end
-                r.note:SetText(row.mine and "|cff9d9d9dyours|r" or AF.FormatMoney(cum))
-                r.sel:SetShown((not res.commodity) and self.selected == i)
+                local note = row.mine and "|cff9d9d9dyours|r" or AF.FormatMoney(cum)
+                if (res.variants or 0) > 1 and row.link then
+                    -- gear with several versions: say which one this listing is
+                    local name = row.link:match("%[(.-)%]")
+                    if name then note = note .. "   |cffc0c0c0" .. name .. "|r" end
+                end
+                r.note:SetText(note)
+                r.sel:SetShown((not res.commodity) and self.picked[row] == true)
                 r:Show()
             else
                 r:Hide()
             end
         end
-        self.buyBtn:SetEnabled(res ~= nil and #res.rows > 0)
+        local hint = (res and not res.commodity and total > 1)
+            and "   |cffc0c0c0Drag over listings to pick several (shift-click: a range, ctrl-click: one more).|r" or ""
+        self.footer:SetText(ScrollText("Listings", self.offset, n, total) .. hint)
         self:UpdateEstimate()
         self:UpdatePurchase()
+        self:UpdateSendState()
     end
 
     v:SetScript("OnShow", function(self) self:Refresh() end)
@@ -559,9 +823,10 @@ function AF:BuyTarget(itemID, qty)
     v.target = itemID
     v.result = nil
     v.selected = nil
+    v.picked, v.anchor, v.dragging = {}, nil, false
     v.assess = nil
-    -- start with the safe quantity from Picks (if given); it's recalculated from the
-    -- live listings as soon as they arrive
+    v.offset = 0
+    -- the quantity is recalculated from the live listings as soon as they arrive
     v.qty:SetText(tostring(math.max(1, qty or 1)))
     v.autoFill = true
     v:Lookup()
@@ -590,6 +855,10 @@ function AF:OnPurchaseState()
                 if v:IsVisible() then v:Lookup() end
             end
         end)
+    elseif pend and pend.state == "failed" and not pend.reloaded then
+        -- show what is really there now; the message stays up until you close it or buy again
+        pend.reloaded = true
+        if v:IsVisible() then v:Lookup() end
     end
 end
 
@@ -604,10 +873,10 @@ function AF:BuildSellView(p, v)
     -- Left: what's in your bags
     local hdr = MakeLabel(v, "GameFontNormalSmall")
     hdr:SetPoint("TOPLEFT", 12, -8)
-    hdr:SetText("Sellable items in your bags (most valuable first)")
+    hdr:SetText("Sellable items in your bags (most valuable first, at the usual price)")
 
     v.rows = {}
-    for i = 1, SELL_ROWS do
+    local function makeRow(i)
         local r = CreateFrame("Button", nil, v)
         r:SetSize(400, ROW_H)
         r:SetPoint("TOPLEFT", 12, -26 - (i - 1) * ROW_H)
@@ -641,12 +910,17 @@ function AF:BuildSellView(p, v)
             GameTooltip:Show()
         end)
         r:SetScript("OnLeave", function() GameTooltip:Hide() end)
-        v.rows[i] = r
+        return r
     end
+    v.makeRow = makeRow
+
+    v.listFooter = MakeLabel(v, "GameFontNormalSmall")
+    v.listFooter:SetPoint("BOTTOMLEFT", 12, 6)
+    v:SetScript("OnSizeChanged", function(self) if self:IsVisible() then self:Refresh() end end)
 
     v:EnableMouseWheel(true)
     v:SetScript("OnMouseWheel", function(self, delta)
-        local max = math.max(0, #(self.entries or {}) - SELL_ROWS)
+        local max = math.max(0, #(self.entries or {}) - (self.numRows or 1))
         self.offset = math.min(max, math.max(0, self.offset - delta * 3))
         self:Refresh()
     end)
@@ -673,7 +947,7 @@ function AF:BuildSellView(p, v)
     v.qty:SetNumeric(true)
     v.qty:SetScript("OnTextChanged", function(_, user) if user then v:UpdateInfo() end end)
     v.allBtn = MakeButton(v, "All", 40, 22, function()
-        if v.sel then v.qty:SetText(tostring(v.sel.count)) v:UpdateInfo() end
+        if v.sel then v.qty:SetText(tostring(v.sel.commodity and v.sel.count or 1)) v:UpdateInfo() end
     end)
     v.allBtn:SetPoint("LEFT", v.qty, "RIGHT", 6, 0)
 
@@ -699,7 +973,7 @@ function AF:BuildSellView(p, v)
         elseif not v.result then
             AF:Print("Still looking up the live listings for this item. Try again in a moment.")
         else
-            AF:Print("No price to suggest: nobody else is listing it, and there's no TSM or scan value for it.")
+            AF:Print("No price to suggest: nobody else is listing it, and the price file has nothing for it.")
         end
     end)
     v.sugBtn:SetPoint("LEFT", v.price, "RIGHT", 6, 0)
@@ -712,6 +986,7 @@ function AF:BuildSellView(p, v)
     for _, d in ipairs(M.DURATIONS) do
         local b = MakeButton(v, d.label, 50, 22, function()
             v.duration = d.id
+            AF.settings.postDuration = d.id -- deposits in the buying rule use the length you post with
             v:UpdateInfo()
         end)
         if prev then b:SetPoint("LEFT", prev, "RIGHT", 4, 0) else b:SetPoint("LEFT", dl, "RIGHT", 10, 0) end
@@ -747,7 +1022,7 @@ function AF:BuildSellView(p, v)
         self.priceDirty = false
         self.suggested = nil
         self.sug = nil
-        self.qty:SetText(tostring(entry.count))
+        self.qty:SetText(tostring(entry.commodity and entry.count or 1)) -- single items post one per click
         self.price:SetText("")
         self:Refresh()
         local target = entry.commodity and entry.itemID or C_AuctionHouse.GetItemKeyFromItem(entry.loc)
@@ -767,7 +1042,7 @@ function AF:BuildSellView(p, v)
         local e = self.sel
         if not e then return end
         local lowest = self.result and M.LowestOther(self.result.rows) or nil
-        local ok, sug = pcall(M.SuggestSellPrice, e.itemID, lowest)
+        local ok, sug = pcall(M.SuggestSellPrice, e.itemID, lowest, self.result and AF.Ref.Entries(self.result) or nil)
         if ok and sug then
             self.sug = sug
             self.suggested = sug.price
@@ -782,18 +1057,16 @@ function AF:BuildSellView(p, v)
         for id, b in pairs(self.durBtns) do b:SetEnabled(id ~= self.duration) end
         if not e then self.info:SetText("") self.postBtn:Disable() return end
 
-        local qty = math.min(tonumber(self.qty:GetText()) or 0, e.count)
+        local qty = math.min(tonumber(self.qty:GetText()) or 0, e.commodity and e.count or 1)
         local price = ParseGold(self.price:GetText())
         local lines = {}
         local sug = self.sug
         if sug and sug.price then
             local head = sug.hold and "|cffff9a33HOLD:|r " or "|cff1eff00Suggested|r "
             lines[#lines + 1] = head .. AF.FormatMoney(sug.price) .. "  |cffc0c0c0(" .. sug.why .. ")|r"
-            if sug.soldPerDay and sug.soldPerDay > 0 and qty > 0 then
-                local days = qty / (sug.soldPerDay * (AF.settings.sellShare or 0.4))
-                lines[#lines + 1] = string.format("|cffc0c0c0About %s to sell %d at a competitive price (TSM: %.1f sold/day, you get ~%d%%)|r",
-                    days < 1 and "under a day" or (math.floor(days + 0.5) .. " days"), qty, sug.soldPerDay,
-                    math.floor((AF.settings.sellShare or 0.4) * 100 + 0.5))
+            if sug.soldPerDay and sug.soldPerDay > 0 then
+                lines[#lines + 1] = string.format("|cffc0c0c0%d sold in the last day%s|r", sug.soldPerDay,
+                    (sug.paid or 0) > 0 and ("; buyers paid " .. AF.FormatMoney(sug.paid) .. " on average") or "")
             end
         end
         if price and sug and sug.floor and price < sug.floor then
@@ -801,16 +1074,26 @@ function AF:BuildSellView(p, v)
                 .. "): you'd lose money or get less than a vendor pays.|r"
         end
         if qty > 0 and price then
+            local cut = AF.settings.cut or 0.05
             local gross = price * qty
-            lines[#lines + 1] = string.format("Total listing: %s   You receive about %s after the %d%% cut",
-                AF.FormatMoney(gross), AF.FormatMoney(gross * (1 - AF.settings.cut)), AF.settings.cut * 100)
+            local net = gross * (1 - cut)
+            lines[#lines + 1] = string.format("Total listing: %s   You receive %s after the %d%% cut",
+                AF.FormatMoney(gross), AF.FormatMoney(net), cut * 100 + 0.5)
             local dep = M.Deposit(e, self.duration, qty)
-            if dep then lines[#lines + 1] = "Deposit: " .. AF.FormatMoney(dep) .. " (lost if you cancel or it expires)" end
-            local be = M.BreakEven(e.itemID)
-            if be then
-                local color = price < be and "|cffff4040" or "|cff1eff00"
-                lines[#lines + 1] = string.format("%sBreak-even %s%s  (you paid about %s each)", color,
-                    AF.FormatMoney(be), "|r", AF.FormatMoney(be * (1 - AF.settings.cut)))
+            if dep then
+                lines[#lines + 1] = "Deposit: " .. AF.FormatMoney(dep) .. "  |cffc0c0c0(returned if it sells, lost if it expires or you cancel)|r"
+            end
+            -- what this sale means against what you paid (from the scorecard)
+            local unitCost = AF.Ledger.UnitCost(e.itemID)
+            if unitCost then
+                local profit = net - unitCost * qty
+                lines[#lines + 1] = string.format("%sIf it sells: %s%s|r  |cffc0c0c0(cost you %s each, deposits already lost included)|r",
+                    profit >= 0 and "|cff1eff00" or "|cffff4040", profit >= 0 and "profit " or "loss ",
+                    AF.FormatMoney(math.abs(profit)), AF.FormatMoney(unitCost))
+                if dep and dep > 0 then
+                    lines[#lines + 1] = string.format("|cffc0c0c0If it doesn't: you lose the %s deposit and your break-even rises to %s each|r",
+                        AF.FormatMoney(dep), AF.FormatMoney((unitCost * qty + dep) / qty / (1 - cut)))
+                end
             end
         end
         self.info:SetText(table.concat(lines, "\n"))
@@ -820,7 +1103,7 @@ function AF:BuildSellView(p, v)
     function v:DoPost()
         local e = self.sel
         if not e then return end
-        local qty = math.min(tonumber(self.qty:GetText()) or 0, e.count)
+        local qty = math.min(tonumber(self.qty:GetText()) or 0, e.commodity and e.count or 1)
         local price = ParseGold(self.price:GetText())
         if qty <= 0 or not price then return end
         M.Post(e, qty, price, self.duration)
@@ -832,17 +1115,19 @@ function AF:BuildSellView(p, v)
         if NeedsAH(self, "Open the auction house to sell.") then return end
         if not self.entries then self:LoadBags() end
         local list = self.entries
-        local max = math.max(0, #list - SELL_ROWS)
+        local n = FitRows(self, 26, 22, self.makeRow)
+        local max = math.max(0, #list - n)
         if self.offset > max then self.offset = max end
+        self.listFooter:SetText(ScrollText("Items", self.offset, n, #list))
         for i, r in ipairs(self.rows) do
-            local e = list[self.offset + i]
+            local e = (i <= n) and list[self.offset + i] or nil
             r.entry = e
             if e then
                 local colored, _, icon = ItemInfo(e.itemID)
                 r.icon:SetTexture(icon)
                 r.name:SetText(colored)
                 r.count:SetText(tostring(e.count))
-                local m = AF.TSMMarket(e.itemID)
+                local m = AF.Ref.Price(e.itemID)
                 r.value:SetText(m and AF.FormatMoney(m) or "")
                 r.sel:SetShown(self.sel == e)
                 r:Show()
@@ -854,7 +1139,7 @@ function AF:BuildSellView(p, v)
         local e = self.sel
         if not e then
             FitTitle(self.title, "Select an item")
-            self.market:SetText("Pick something from your bags. The price box is filled with the suggested price:\nan undercut of the cheapest other listing, never below what you paid.")
+            self.market:SetText("Pick something from your bags. The price box is filled with the suggested price:\njust under the cheapest other listing (or under the old price when a few cheap ones sit below it), never below what you paid.")
             self:UpdateInfo()
             return
         end
@@ -876,8 +1161,10 @@ function AF:BuildSellView(p, v)
             end
             if #res.rows > 0 and res.rows[1].mine then parts[#parts + 1] = "You already hold the lowest listing." end
         end
-        local m = AF.TSMMarket(e.itemID)
-        if m then parts[#parts + 1] = "TSM market: " .. AF.FormatMoney(m) end
+        local d = AF.Ref.Get(e.itemID)
+        if d then
+            parts[#parts + 1] = "Usual price: " .. AF.FormatMoney(d.ref) .. (d.stable and "" or " |cffff9a33(moving)|r")
+        end
         self.market:SetText(table.concat(parts, "\n"))
         self:UpdateInfo()
     end
@@ -943,7 +1230,7 @@ function AF:BuildAuctionsView(p, v)
     ih:SetText("Item")
 
     v.rows = {}
-    for i = 1, AUC_ROWS do
+    local function makeRow(i)
         local r = CreateFrame("Frame", nil, v)
         r:SetHeight(ROW_H)
         r:SetPoint("TOPLEFT", 8, -56 - (i - 1) * ROW_H)
@@ -970,12 +1257,17 @@ function AF:BuildAuctionsView(p, v)
         item:SetPoint("RIGHT", r, "RIGHT", -(itemRightOff - 8), 0)
         item:SetWordWrap(false)
         r.cells.item = item
-        v.rows[i] = r
+        return r
     end
+    v.makeRow = makeRow
+
+    v.footer = MakeLabel(v, "GameFontNormalSmall")
+    v.footer:SetPoint("BOTTOMLEFT", 12, 6)
+    v:SetScript("OnSizeChanged", function(self) if self:IsVisible() then self:Refresh() end end)
 
     v:EnableMouseWheel(true)
     v:SetScript("OnMouseWheel", function(self, delta)
-        local max = math.max(0, #M.owned - AUC_ROWS)
+        local max = math.max(0, #M.owned - (self.numRows or 1))
         self.offset = math.min(max, math.max(0, self.offset - delta * 3))
         self:Refresh()
     end)
@@ -1002,10 +1294,12 @@ function AF:BuildAuctionsView(p, v)
     function v:Refresh()
         if NeedsAH(self, "Open the auction house to see your auctions.") then return end
         local list = M.owned
-        local max = math.max(0, #list - AUC_ROWS)
+        local n = FitRows(self, 56, 22, self.makeRow)
+        local max = math.max(0, #list - n)
         if self.offset > max then self.offset = max end
+        self.footer:SetText(ScrollText("Auctions", self.offset, n, #list))
         for i, r in ipairs(self.rows) do
-            local a = list[self.offset + i]
+            local a = (i <= n) and list[self.offset + i] or nil
             r.auction = a
             if a then
                 local colored, _, icon = ItemInfo(a.itemID)
@@ -1013,17 +1307,13 @@ function AF:BuildAuctionsView(p, v)
                 r.cells.item:SetText(colored)
                 r.cells.qty:SetText(tostring(a.qty))
                 local u = M.undercut[a.itemID]
-                -- for single items the buyout is for the whole stack
-                local unit = a.buyout
-                if u and u.commodity == false and a.qty > 0 then
-                    unit = a.buyout / a.qty
-                end
+                local unit = a.buyout -- always the price of one
                 r.cells.mine:SetText(AF.FormatMoney(unit))
                 r.cells.time:SetText(FmtTime(a.timeLeft))
                 if u and u.other then
                     r.cells.other:SetText(AF.FormatMoney(u.other))
                     if u.other < (u.mine or unit) then
-                        local sug = M.SuggestSellPrice(a.itemID, u.other)
+                        local sug = M.SuggestSellPrice(a.itemID, u.other, u.entries)
                         if sug.hold then
                             r.cells.status:SetText("|cffff4040UNDERCUT|r  |cffff9a33hold (below your cost)|r")
                         else

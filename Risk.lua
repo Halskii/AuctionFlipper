@@ -74,12 +74,16 @@ function AF:ItemMetrics(itemID, kind, opts)
     if kind == "market" and m.tsmLoaded then
         m.soldPerDay = ratio(s.tsmSoldSource, itemID)
         m.saleRate = ratio(s.tsmSaleSource, itemID)
-        m.histAvg = tsm(s.tsmHistSource, itemID)
+        -- TSM's historical price is a 60-day average: only used when your data
+        -- window reaches back that far (/flip set datadays).
+        if (s.dataDays or 60) >= 60 then m.histAvg = tsm(s.tsmHistSource, itemID) end
         m.marketNow = tsm(s.tsmSource, itemID)
         m.saleAvg = tsm(s.tsmSaleAvgSource, itemID)
     end
     if kind == "vendor" then m.vendor = select(11, GetInfo(itemID)) end
-    if hist and hist.v and #hist.v >= 3 then m.hist = hist.v end
+    -- your own scans inside the data window
+    local recent = AF.Recent(hist, "v", "ts", s.dataDays)
+    if #recent >= 3 then m.hist = recent end
 
     -- supply signals for the score
     if agg then
@@ -94,9 +98,10 @@ function AF:ItemMetrics(itemID, kind, opts)
         if hist.qty then m.supply, m.supplyLive = hist.qty, false end
         m.floorCount = hist.near
     end
-    if hist and hist.q and #hist.q >= 3 then
-        m.supplyMedian = AF.Median(hist.q)
-        m.supplyHist = hist.q
+    local supply = AF.Recent(hist, "q", "qt", s.dataDays)
+    if #supply >= 3 then
+        m.supplyMedian = AF.Median(supply)
+        m.supplyHist = supply
     end
 
     m.entries = opts.entries or (agg and agg.entries) or nil
