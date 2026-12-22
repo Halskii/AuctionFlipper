@@ -2,7 +2,7 @@ local ADDON, AF = ...
 _G.AuctionFlipper = AF
 
 AF.name = ADDON
-AF.version = "0.2.0"
+AF.version = "0.3.0"
 
 -- All money values are stored in copper (1g = 10000c).
 AF.defaults = {
@@ -40,6 +40,11 @@ AF.defaults = {
     autoOpen = false,       -- open the Flipper tab whenever the auction house opens
     alertSound = true,      -- play a sound when the live scan finds a deal
     ahScale = 1,            -- size of the auction house window (1 = normal)
+    -- Crafts (Crafts.lua)
+    craftUpdate = true,     -- look up your recipes' materials whenever the auction house opens
+    craftMinutes = 5,       -- ... except prices looked up less than this long ago
+    craftInfo = true,       -- show craft cost and profit in the profession window
+    craftOnlyProfit = false, -- Crafts view: hide what loses money
 }
 
 function AF:Print(...)
@@ -199,10 +204,11 @@ local numericSettings = {
     maxPrice = { scale = GOLD, label = "max buy price (gold, 0 = none)" },
     undercut = { scale = 1, label = "undercut amount (copper)" },
     undercutInterval = { scale = 1, label = "seconds between undercut checks" },
+    craftMinutes = { scale = 1, label = "Crafts: minutes before a material is looked up again when the auction house opens" },
     postDuration = { scale = 1, label = "post duration used for deposits and posting: 1=2h 2=8h 3=24h" },
 }
 local boolSettings = { "includeGear", "bulkAll", "resets", "tooltip", "autoOpen", "undercutCheck", "affordOnly",
-    "alertSound" }
+    "alertSound", "craftUpdate", "craftInfo" }
 
 local function ShowConfig()
     local s = AF.settings
@@ -225,6 +231,7 @@ local function ShowHelp()
     print("  /flip            open/close the Flipper tab (or a window if the AH is closed)")
     print("  /flip live       start or stop the live scan (auction house must be open)")
     print("  /flip bulk       open the Bulk view (cheap groups of trade goods)")
+    print("  /flip crafts     open the Crafts view (what your recipes cost to make and what they earn)")
     print("  /flip scan       one full auction house scan (the game allows one every 15 minutes)")
     print("  /flip why <item> why an item is or isn't a deal right now (shift-click the item after typing /flip why)")
     print("  /flip data       how old the price file is and what it holds")
@@ -250,6 +257,8 @@ SlashCmdList["AUCTIONFLIPPER"] = function(raw)
         AF:ToggleLive()
     elseif cmd == "bulk" then
         AF:OpenView("bulk")
+    elseif cmd == "crafts" or cmd == "craft" then
+        AF:OpenView("crafts")
     elseif cmd == "why" then
         AF:Why(rawRest)
     elseif cmd == "scan" then

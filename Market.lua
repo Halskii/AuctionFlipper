@@ -198,6 +198,38 @@ end
 
 local SendBrowse, SendBrowseMore -- defined with the browse code below
 
+-- Watching what else uses the auction house: the normal tabs, or another addon. The game
+-- drops requests that collide, so the background price updates (Crafts.lua) hold off for
+-- a few seconds after anything that wasn't sent from here.
+local sending = false
+local quietUntil = 0
+
+-- Makes one of our own requests, so it isn't mistaken for somebody else's.
+local function Send(fn, ...)
+    sending = true
+    local ok, err = pcall(fn, ...)
+    sending = false
+    return ok, err
+end
+
+-- Seconds the background updates should still wait (0 = go ahead).
+function M.Quiet()
+    return math.max(0, quietUntil - GetTime())
+end
+
+for name, seconds in pairs({
+    SendSearchQuery = 4, SendSellSearchQuery = 4, SendBrowseQuery = 4, RequestMoreBrowseResults = 4,
+    PostItem = 4, PostCommodity = 4, CancelAuction = 4, PlaceBid = 4,
+    StartCommoditiesPurchase = 30, -- a price is on screen, waiting for your click
+    ConfirmCommoditiesPurchase = 4, CancelCommoditiesPurchase = 1,
+}) do
+    if AH[name] and hooksecurefunc then
+        hooksecurefunc(AH, name, function()
+            if not sending then quietUntil = GetTime() + seconds end
+        end)
+    end
+end
+
 -- A purchase that is being priced, waiting for your Confirm click, or on its way.
 local function PurchaseActive()
     local p = M.pending
@@ -224,7 +256,12 @@ pump = function()
         SendBrowseMore(job)
         return
     end
-    AH.SendSearchQuery(job.key, Sorts(), true)
+    local ok, err = Send(AH.SendSearchQuery, job.key, Sorts(), true)
+    if not ok then
+        AF:Print("search error: " .. tostring(err))
+        finish(nil)
+        return
+    end
     C_Timer.After(8, function()
         if current == job then finish(nil) end -- no answer: give up on this one
     end)
@@ -384,7 +421,7 @@ SendBrowse = function(job)
     job.seq, job.prices, job.keys, job.rows, job.waiting = 1, {}, {}, 0, true
     local query = { searchString = job.searchString or "", sorts = Sorts(), filters = BrowseFilters() }
     if job.classID then query.itemClassFilters = { { classID = job.classID } } end
-    local ok = pcall(AH.SendBrowseQuery, query)
+    local ok = Send(AH.SendBrowseQuery, query)
     if not ok then BrowseEnd(job, false) return end
     BrowseWatchdog(job)
 end
@@ -397,7 +434,7 @@ SendBrowseMore = function(step)
         return
     end
     job.seq, job.waiting = job.seq + 1, true
-    local ok = pcall(AH.RequestMoreBrowseResults)
+    local ok = Send(AH.RequestMoreBrowseResults)
     if not ok then BrowseEnd(job, false) return end
     BrowseWatchdog(job)
 end

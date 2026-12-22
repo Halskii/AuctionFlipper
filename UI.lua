@@ -95,12 +95,13 @@ local DEPOSIT_KIND = {
 -- Top bar switches between the views.
 
 local VIEWS = {
-    { key = "deals",     label = "Deals" },
-    { key = "bulk",      label = "Bulk" },
-    { key = "scorecard", label = "Scorecard" },
-    { key = "buy",       label = "Buy" },
-    { key = "sell",      label = "Sell" },
-    { key = "auctions",  label = "Auctions" },
+    { key = "deals",     label = "Deals",     w = 60 },
+    { key = "bulk",      label = "Bulk",      w = 54 },
+    { key = "crafts",    label = "Crafts",    w = 62 },
+    { key = "scorecard", label = "Scorecard", w = 82 },
+    { key = "buy",       label = "Buy",       w = 50 },
+    { key = "sell",      label = "Sell",      w = 50 },
+    { key = "auctions",  label = "Auctions",  w = 98 }, -- room for the undercut count
 }
 
 function AF:BuildPanel(parent)
@@ -115,7 +116,7 @@ function AF:BuildPanel(parent)
     local prev
     for i, v in ipairs(VIEWS) do
         local b = CreateFrame("Button", nil, p, "UIPanelButtonTemplate")
-        b:SetSize(78, 24)
+        b:SetSize(v.w, 24)
         if prev then b:SetPoint("LEFT", prev, "RIGHT", 4, 0) else b:SetPoint("TOPLEFT", 8, -8) end
         b:SetText(v.label)
         b:SetScript("OnClick", function() p:ShowView(v.key) end)
@@ -195,6 +196,7 @@ function AF:BuildPanel(parent)
     p.dealsView = p.views.deals
     AF:BuildDealsView(p, p.views.deals)
     AF:BuildBulkView(p, p.views.bulk)
+    if AF.BuildCraftsView then AF:BuildCraftsView(p, p.views.crafts) end
     if AF.BuildScorecardView then AF:BuildScorecardView(p, p.views.scorecard) end
     if AF.BuildBuyView then AF:BuildBuyView(p, p.views.buy) end
     if AF.BuildSellView then AF:BuildSellView(p, p.views.sell) end
@@ -1015,6 +1017,7 @@ function AF:OnAuctionHouseShow()
             or "No price file yet. Run tools\\update_prices.py on your PC, then /reload.")
     end
     self:UpdateStatus()
+    self.Craft.OnOpen() -- look up what your recipes need, in the background
     if self.settings.autoOpen then
         -- wait a moment so the auction house finishes selecting its default tab first
         C_Timer.After(0.3, function()
@@ -1028,6 +1031,7 @@ end
 function AF:OnAuctionHouseClosed()
     self:HoldLive() -- before the tab is hidden: it remembers whether you were on it
     self:StopLive(true)
+    self.Craft.StopUpdate()
     self.Market.OnClose()
     self:HideTab(true)
 end
