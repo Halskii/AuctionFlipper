@@ -1017,7 +1017,6 @@ function AF:OnAuctionHouseShow()
             or "No price file yet. Run tools\\update_prices.py on your PC, then /reload.")
     end
     self:UpdateStatus()
-    self.Craft.OnOpen() -- look up what your recipes need, in the background
     if self.settings.autoOpen then
         -- wait a moment so the auction house finishes selecting its default tab first
         C_Timer.After(0.3, function()
@@ -1045,19 +1044,56 @@ end)
 
 -- Tooltip --------------------------------------------------------------------
 
+-- The item a tooltip was opened on: how many are in the stack, and whether that very item
+-- is soulbound. nil when it isn't a real item in your bags or bank (a link, a list row).
+local function HoveredStack(data)
+    if not (data.guid and C_Item and C_Item.GetItemLocation and C_Item.GetStackCount) then return nil end
+    local ok, count, bound = pcall(function()
+        local loc = C_Item.GetItemLocation(data.guid)
+        if not loc then return nil end
+        return C_Item.GetStackCount(loc), C_Item.IsBound and C_Item.IsBound(loc)
+    end)
+    if ok then return count, bound end
+end
+
 function AF:SetupTooltip()
     if not (TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType) then
         return
     end
+    local coins = AF.FormatCoins
     TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
         if not AF.settings or not AF.settings.tooltip then return end
         if tooltip ~= GameTooltip or not data or not data.id then return end
         local d = R.Get(data.id)
-        if not d then return end
-        tooltip:AddDoubleLine("Flipper usual price", AF.FormatMoney(d.ref)
-            .. (d.stable and "" or "  |cffff9a33(moving)|r"))
-        if (d.paid or 0) > 0 then
-            tooltip:AddDoubleLine("Flipper paid / sold (24h)", AF.FormatMoney(d.paid) .. "  |cff9d9d9d(" .. d.sold .. " sold)|r")
+        -- our own lists explain their prices themselves
+        local owner = tooltip.GetOwner and tooltip:GetOwner()
+        local ours = owner and (owner.deal or owner.lot or owner.verdict)
+        local count, bound = HoveredStack(data)
+        local sale, how
+        if not ours and not bound then sale, how = AF.Craft.SalePrice(data.id) end
+        if not d and not sale then return end
+
+        local function line(label, copper, r, g, b)
+            tooltip:AddDoubleLine(label, coins(copper), r, g, b, 1, 1, 1)
+        end
+        tooltip:AddLine(" ")
+        tooltip:AddDoubleLine("Auction Flipper", sale and AF.Craft.SourceText(how) or "", 0.2, 0.8, 1, 0.6, 0.6, 0.6)
+        if sale then
+            -- the deposit isn't taken off: it comes back when the auction sells
+            local net = sale * (1 - (AF.settings.cut or 0.05))
+            local stack = count and count > 1 and count or nil
+            line("You'd get for 1", net, 0.3, 1, 0.3)
+            if stack then line("You'd get for " .. stack, net * stack, 0.3, 1, 0.3) end
+            local vendor = select(11, GetInfo(data.id)) or 0
+            if vendor > net then line("Vendor pays more for " .. (stack or 1), vendor * (stack or 1), 1, 0.6, 0.2) end
+            if d then tooltip:AddLine(" ") end
+        end
+        if d then
+            line(d.stable and "Usual price" or "Usual price |cffff9a33(moving)|r", d.ref, 1, 0.82, 0)
+            if (d.paid or 0) > 0 then
+                line("Buyers paid", d.paid, 1, 0.82, 0)
+                tooltip:AddDoubleLine("Sold in 24h", tostring(d.sold), 1, 0.82, 0, 1, 1, 1)
+            end
         end
     end)
 end

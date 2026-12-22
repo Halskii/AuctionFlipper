@@ -2,7 +2,7 @@ local ADDON, AF = ...
 _G.AuctionFlipper = AF
 
 AF.name = ADDON
-AF.version = "0.3.0"
+AF.version = "0.3.4"
 
 -- All money values are stored in copper (1g = 10000c).
 AF.defaults = {
@@ -41,8 +41,6 @@ AF.defaults = {
     alertSound = true,      -- play a sound when the live scan finds a deal
     ahScale = 1,            -- size of the auction house window (1 = normal)
     -- Crafts (Crafts.lua)
-    craftUpdate = true,     -- look up your recipes' materials whenever the auction house opens
-    craftMinutes = 5,       -- ... except prices looked up less than this long ago
     craftInfo = true,       -- show craft cost and profit in the profession window
     craftOnlyProfit = false, -- Crafts view: hide what loses money
 }
@@ -146,6 +144,27 @@ function AF.FormatMoney(copper)
     return (neg and "-" or "") .. out
 end
 
+-- The same with coin icons. Every coin below the first is always shown with two digits, so
+-- right-aligned prices line up coin under coin. size = icon size (default 14).
+local COINS = {
+    { 10000, "Gold" }, { 100, "Silver" }, { 1, "Copper" },
+}
+function AF.FormatCoins(copper, size)
+    if not copper then return "-" end
+    size = size or 14
+    local left = math.abs(math.floor(copper + 0.5))
+    local parts = {}
+    for _, coin in ipairs(COINS) do
+        local n = math.floor(left / coin[1])
+        left = left - n * coin[1]
+        if n > 0 or #parts > 0 or coin[1] == 1 then
+            parts[#parts + 1] = string.format(#parts > 0 and "%02d|TInterface\\MoneyFrame\\UI-%sIcon:%d:%d:2:0|t"
+                or "%d|TInterface\\MoneyFrame\\UI-%sIcon:%d:%d:2:0|t", n, coin[2], size, size)
+        end
+    end
+    return (copper < 0 and "-" or "") .. table.concat(parts, "  ")
+end
+
 AF.events = {}
 local frame = CreateFrame("Frame")
 AF.eventFrame = frame
@@ -204,11 +223,10 @@ local numericSettings = {
     maxPrice = { scale = GOLD, label = "max buy price (gold, 0 = none)" },
     undercut = { scale = 1, label = "undercut amount (copper)" },
     undercutInterval = { scale = 1, label = "seconds between undercut checks" },
-    craftMinutes = { scale = 1, label = "Crafts: minutes before a material is looked up again when the auction house opens" },
     postDuration = { scale = 1, label = "post duration used for deposits and posting: 1=2h 2=8h 3=24h" },
 }
 local boolSettings = { "includeGear", "bulkAll", "resets", "tooltip", "autoOpen", "undercutCheck", "affordOnly",
-    "alertSound", "craftUpdate", "craftInfo" }
+    "alertSound", "craftInfo" }
 
 local function ShowConfig()
     local s = AF.settings

@@ -6,9 +6,10 @@ local R, M = AF.Ref, AF.Market
 --
 --   recipes   read from the profession window (the game only lists them while it is open)
 --             and saved per character, so each profession has to be opened once
---   prices    every time the auction house opens, the listings of every material (and of
---             the crafted items) are looked up one after another in the background; until
---             then, or for anything not looked up, the hourly price file is used
+--   prices    come from the hourly price file, like everything else in the addon. The
+--             "Update prices now" button in the Crafts view looks up the live listings of
+--             every material and crafted item, and those are used until they are over an
+--             hour old and a newer price file is loaded
 --   vendors   what a vendor charges is remembered when you visit one, and used when it is
 --             cheaper than the auction house
 --
@@ -108,7 +109,7 @@ function C.ReadProfession()
     end
     book[key] = { name = base.professionName or tostring(key), t = time(), recipes = recipes }
     if not old then
-        AF:Print(string.format("%s: %d recipes saved. Their materials are priced every time you open the auction house.",
+        AF:Print(string.format("%s: %d recipes saved. /flip crafts shows what they cost to make and earn.",
             book[key].name, n))
     end
     return n
@@ -313,7 +314,7 @@ function C.List(onlyProfit)
     return list
 end
 
--- Updating prices when the auction house opens --------------------------------------------
+-- Updating prices from the live listings (the button in the Crafts view) -------------------
 -- One lookup at a time through the same queue as everything else. It steps aside while
 -- you (or another addon) use the auction house, because the game drops requests that
 -- collide with one another.
@@ -321,16 +322,13 @@ end
 C.update = { running = false }
 
 -- Items to look up: materials first, then what the recipes make.
-function C.Wanted(force)
-    local list, seen, live = {}, {}, LivePrices()
-    local fresh = (AF.settings.craftMinutes or 5) * 60
+function C.Wanted()
+    local list, seen = {}, {}
     local function add(id)
         if not id or seen[id] then return end
         seen[id] = true
-        local e = live[id]
-        if not force and e and time() - e.t < fresh then return end
         -- gear can only be looked up under a key learned from browsing; browsing here would
-        -- wipe the results you are looking at, so gear without one uses the price file
+        -- wipe the results you are looking at, so gear uses the price file unless a scan has seen it
         if R.IsGear(id) and not M.itemKeys[id] then return end
         if GetInfo(id) == nil and C_Item and C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(id) end
         list[#list + 1] = id
@@ -421,25 +419,17 @@ local function Step()
     end)
 end
 
--- force: look everything up again, even prices only a few minutes old
-function C.StartUpdate(force)
+-- Returns false if it can't start: auction house closed, already running, or no recipes.
+function C.StartUpdate()
     local u = C.update
     if u.running or not AF.ahOpen then return false end
-    local todo = C.Wanted(force)
+    local todo = C.Wanted()
     if #todo == 0 then return false end
     u.running, u.todo, u.total, u.done, u.failed = true, todo, #todo, 0, 0
     u.token = (u.token or 0) + 1
     C.Changed()
     Step()
     return true
-end
-
-function C.OnOpen()
-    if not AF.settings.craftUpdate then return end
-    -- a moment for the auction house to settle and the undercut check to go first
-    C_Timer.After(2, function()
-        if AF.ahOpen then C.StartUpdate(false) end
-    end)
 end
 
 -- Text ------------------------------------------------------------------------------------
@@ -452,10 +442,10 @@ local function Ago(t)
     return math.floor(d / 86400 + 0.5) .. "d ago"
 end
 
+local function Coins(copper) return AF.FormatCoins(copper, 12) end
+
 local function Signed(copper)
-    if copper >= 0 then return "|cff1eff00" .. AF.FormatMoney(copper) .. "|r" end
-    -- FormatMoney colours each coin, which would hide the red: strip those
-    return "|cffff4040" .. AF.FormatMoney(copper):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "") .. "|r"
+    return (copper >= 0 and "|cff1eff00" or "|cffff4040") .. Coins(copper) .. "|r"
 end
 
 local function SourceText(how)
@@ -467,6 +457,8 @@ local function SourceText(how)
     if how.short then text = text .. ", not enough listed" end
     return text
 end
+
+C.SourceText = SourceText
 
 local function ItemName(id)
     local name = GetInfo(id)
@@ -481,9 +473,9 @@ function C.AddTooltip(v)
     tip:AddLine("Materials for one craft", 1, 0.82, 0)
     for _, m in ipairs(v.mats) do
         line(string.format("%d x %s  |cff9d9d9d(%s)|r", m.qty, ItemName(m.itemID), SourceText(m.how)),
-            m.cost and AF.FormatMoney(m.cost) or "|cffff4040?|r")
+            m.cost and Coins(m.cost) or "|cffff4040?|r")
     end
-    line("Craft cost", v.cost and AF.FormatMoney(v.cost) or "|cffff4040unknown|r")
+    line("Craft cost", v.cost and Coins(v.cost) or "|cffff4040unknown|r")
     if not v.itemID then
         tip:AddLine("Makes no item, so there is nothing to price a sale with.", 0.7, 0.7, 0.7, true)
         return
@@ -491,18 +483,18 @@ function C.AddTooltip(v)
     tip:AddLine(" ")
     if v.sale then
         line(string.format("Sells at%s  |cff9d9d9d(%s)|r", v.n ~= 1 and string.format(" (makes %s)", tostring(v.n)) or "",
-            SourceText(v.saleHow)), AF.FormatMoney(v.sale) .. (v.n ~= 1 and " each" or ""))
+            SourceText(v.saleHow)), Coins(v.sale) .. (v.n ~= 1 and " each" or ""))
         if v.saleHow.capped then
             tip:AddLine("  Listings are higher, but buyers paid less than that in the last day.", 0.7, 0.7, 0.7, true)
         end
-        line("AH cut", "-" .. AF.FormatMoney(v.cut), 1, 0.6, 0.6)
-        line("Lost deposit", "-" .. AF.FormatMoney(v.deposit), 1, 0.6, 0.6)
+        line("AH cut", "-" .. Coins(v.cut), 1, 0.6, 0.6)
+        line("Lost deposit", "-" .. Coins(v.deposit), 1, 0.6, 0.6)
     elseif v.bound then
         tip:AddLine("Binds when made: it can't be auctioned.", 0.7, 0.7, 0.7, true)
     else
         tip:AddLine("No auction house price known for the crafted item.", 0.7, 0.7, 0.7, true)
     end
-    if v.vendor then line(v.sale and "A vendor pays more" or "A vendor pays", AF.FormatMoney(v.net), 1, 0.82, 0) end
+    if v.vendor then line(v.sale and "A vendor pays more" or "A vendor pays", Coins(v.net), 1, 0.82, 0) end
     if v.profit then line("Profit", Signed(v.profit)) end
     if v.sold then line("Sold in the last day", tostring(v.sold)) end
 end
@@ -525,13 +517,13 @@ local function DrawInfo()
     local v = C.Evaluate(r)
     info.verdict = v
 
-    local lines = { "|cff33ccffFlipper|r  Craft cost: " .. (v.cost and AF.FormatMoney(v.cost)
+    local lines = { "|cff33ccffFlipper|r  Craft cost: " .. (v.cost and Coins(v.cost)
         or ("|cffff4040no price for " .. ItemName(v.missing[1]) .. "|r")) }
     if v.itemID then
         if v.vendor then
-            lines[#lines + 1] = "Sell to a vendor: " .. AF.FormatMoney(v.net)
+            lines[#lines + 1] = "Sell to a vendor: " .. Coins(v.net)
         elseif v.sale then
-            lines[#lines + 1] = "Sells at: " .. AF.FormatMoney(v.sale) .. (v.n ~= 1 and " each" or "")
+            lines[#lines + 1] = "Sells at: " .. Coins(v.sale) .. (v.n ~= 1 and " each" or "")
                 .. (v.sold and ("  |cff9d9d9d" .. v.sold .. " sold/day|r") or "")
         else
             lines[#lines + 1] = "Sells at: |cff9d9d9d" .. (v.bound and "can't be auctioned" or "no price known") .. "|r"
@@ -591,7 +583,7 @@ local function HookWindow()
     info.text = info:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     info.text:SetPoint("TOPLEFT")
     info.text:SetJustifyH("LEFT")
-    info.text:SetSpacing(2)
+    info.text:SetSpacing(4)
     info:EnableMouse(true)
     info:SetScript("OnEnter", function(self)
         if not self.verdict then return end
@@ -631,9 +623,9 @@ local COLS = {
     { key = "age",    label = "Prices",     w = 62 },
     { key = "sold",   label = "Sold/day",   w = 56 },
     { key = "roi",    label = "Return",     w = 50 },
-    { key = "profit", label = "Profit",     w = 86 },
-    { key = "sale",   label = "Sells at",   w = 86 },
-    { key = "cost",   label = "Craft cost", w = 86 },
+    { key = "profit", label = "Profit",     w = 106 },
+    { key = "sale",   label = "Sells at",   w = 106 },
+    { key = "cost",   label = "Craft cost", w = 106 },
 }
 do
     local off = 8
@@ -653,10 +645,17 @@ function AF:BuildCraftsView(p, v)
     update:SetText("Update prices now")
     update:SetScript("OnClick", function()
         if not AF.ahOpen then AF:Print("Open the auction house first.") return end
-        if not C.StartUpdate(true) and not C.update.running then
+        if not C.StartUpdate() and not C.update.running then
             AF:Print("No recipes saved yet. Open your profession window once.")
         end
     end)
+    update:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:AddLine("Update prices now", 1, 1, 1)
+        GameTooltip:AddLine("Looks up the live listings of everything your recipes need and make. Without it, the hourly price file is used. The auction house has to be open.", 0.8, 0.8, 0.8, true)
+        GameTooltip:Show()
+    end)
+    update:SetScript("OnLeave", function() GameTooltip:Hide() end)
     v.updateButton = update
 
     local only = CreateFrame("CheckButton", nil, v, "UICheckButtonTemplate")
@@ -795,8 +794,8 @@ function AF:BuildCraftsView(p, v)
                 if d.n ~= 1 then name = name .. " x" .. d.n end
                 row.icon:SetTexture(icon or 134400)
                 row.cells.item:SetText(name)
-                row.cells.cost:SetText(d.cost and AF.FormatMoney(d.cost) or "|cffff9a33no price|r")
-                row.cells.sale:SetText(d.vendor and "|cffffd100vendor|r" or d.sale and AF.FormatMoney(d.sale) or "|cff9d9d9d-|r")
+                row.cells.cost:SetText(d.cost and Coins(d.cost) or "|cffff9a33no price|r")
+                row.cells.sale:SetText(d.vendor and "|cffffd100vendor|r" or d.sale and Coins(d.sale) or "|cff9d9d9d-|r")
                 row.cells.profit:SetText(d.profit and Signed(d.profit) or "|cff9d9d9d-|r")
                 row.cells.roi:SetText(d.roi and string.format("%d%%", math.floor(d.roi * 100 + 0.5)) or "|cff9d9d9d-|r")
                 row.cells.sold:SetText(d.sold and tostring(d.sold) or "|cff9d9d9d-|r")
@@ -814,7 +813,7 @@ function AF:BuildCraftsView(p, v)
         else
             self.footer:SetText("")
             self.empty:SetText(#C.Recipes() > 0 and "Nothing you can craft makes a profit at these prices."
-                or "No recipes saved for this character yet.\n|cffc0c0c0Open each of your profession windows once; after that their materials are priced every time you open the auction house.|r")
+                or "No recipes saved for this character yet.\n|cffc0c0c0Open each of your profession windows once; after that this list shows what each craft costs and earns.|r")
         end
     end
 

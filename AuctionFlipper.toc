@@ -2,7 +2,7 @@
 ## Title: Auction Flipper
 ## Notes: Flags auction listings far under an item's usual price, counts the AH cut and deposit in every profit figure, and keeps a scorecard. You still click to buy.
 ## Author: James Hall
-## Version: 0.3.0
+## Version: 0.3.4
 ## SavedVariables: AuctionFlipperDB
 ## Category: Economy
 
