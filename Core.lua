@@ -2,7 +2,7 @@ local ADDON, AF = ...
 _G.AuctionFlipper = AF
 
 AF.name = ADDON
-AF.version = "0.3.4"
+AF.version = "0.5.3"
 
 -- All money values are stored in copper (1g = 10000c).
 AF.defaults = {
@@ -39,6 +39,8 @@ AF.defaults = {
     postDuration = 2,       -- 1 = 2h, 2 = 8h, 3 = 24h (Forever's auction lengths)
     autoOpen = false,       -- open the Flipper tab whenever the auction house opens
     alertSound = true,      -- play a sound when the live scan finds a deal
+    popup = false,          -- pop up big deals with a Buy button while a scan runs (Popup.lua)
+    popupProfit = 10000,    -- the profit a deal needs to pop up (copper)
     ahScale = 1,            -- size of the auction house window (1 = normal)
     -- Crafts (Crafts.lua)
     craftInfo = true,       -- show craft cost and profit in the profession window
@@ -213,6 +215,7 @@ local numericSettings = {
     resetShare = { scale = 0.01, label = "Resets: floor bought may be at most this % of a day's sales" },
     resetMax = { scale = 0.01, label = "Resets: never plan to sell more than this % above the usual price" },
     minProfit = { scale = GOLD, label = "min profit per buy after cut and deposit (gold)" },
+    popupProfit = { scale = GOLD, label = "profit a deal needs to appear in the popup (gold)" },
     minROI = { scale = 0.01, label = "min return on the gold spent (%)" },
     failPosts = { scale = 1, label = "failed postings assumed per flip (deposits counted as cost)" },
     maxItemShare = { scale = 0.01, label = "max % of your gold in one buy" },
@@ -226,7 +229,7 @@ local numericSettings = {
     postDuration = { scale = 1, label = "post duration used for deposits and posting: 1=2h 2=8h 3=24h" },
 }
 local boolSettings = { "includeGear", "bulkAll", "resets", "tooltip", "autoOpen", "undercutCheck", "affordOnly",
-    "alertSound", "craftInfo" }
+    "alertSound", "craftInfo", "popup" }
 
 local function ShowConfig()
     local s = AF.settings

@@ -71,10 +71,8 @@ function L.Buy(itemID, qty, total)
     st.lots[#st.lots + 1] = lot
     while #st.lots > MAX_LOTS do table.remove(st.lots, 1) end
     local find = AF.finds and AF.finds[itemID]
-    if find and not find.bought then
-        find.bought = true
-        st.finds.bought = (st.finds.bought or 0) + 1
-    end
+    if find then st.finds.bought = (st.finds.bought or 0) + 1 end
+    AF:Traded(itemID)
     Changed()
     return lot
 end
@@ -102,6 +100,7 @@ function L.Posted(itemID, qty, unitPrice, duration, deposit)
     for _, lot in ipairs(OpenLots(function(l) return l.itemID == itemID end)) do
         lot.listed = unitPrice
     end
+    AF:Traded(itemID)
     Changed()
 end
 
@@ -286,6 +285,20 @@ function L.Summary()
     s.depLost = lotDep
     s.otherDepLost = math.max(0, (st.depLost or 0) - lotDep)
     return s
+end
+
+-- { [itemID] = profit } for every item whose finished flips made money overall.
+function L.Winners()
+    local sum = {}
+    for _, lot in ipairs(Store().lots) do
+        if lot.closed or lot.sold >= lot.qty then
+            sum[lot.itemID] = (sum[lot.itemID] or 0) + L.LotProfit(lot)
+        end
+    end
+    for itemID, profit in pairs(sum) do
+        if profit <= 0 then sum[itemID] = nil end
+    end
+    return sum
 end
 
 -- Newest first.

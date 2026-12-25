@@ -131,19 +131,33 @@ function R.ItemType(itemID)
     return TYPE_BY_CLASS[classID] or "other", classID
 end
 
--- How many items of each class the price file holds: a guide to how long a browse of
--- that class will be.
-local classCounts, classCountsFor
-function R.ClassCounts()
+-- The corner of the auction house an item is listed in: its class and subclass, and for gear
+-- the slot. wide = the class only. Returns a name for it and the game's filter for browsing it.
+function R.Chunk(itemID, wide)
+    local _, _, _, _, _, classID, subClassID = GetInstant(itemID)
+    if classID == nil then return nil end
+    if wide or subClassID == nil then return tostring(classID), { classID = classID } end
+    local slot
+    if (classID == 2 or classID == 4) and C_Item and C_Item.GetItemInventoryTypeByID then
+        slot = C_Item.GetItemInventoryTypeByID(itemID)
+    end
+    return classID .. ":" .. subClassID .. (slot and (":" .. slot) or ""),
+        { classID = classID, subClassID = subClassID, inventoryType = slot }
+end
+
+-- How many items of each corner the price file holds: a guide to how long sweeping it takes.
+local chunkCounts, chunkCountsFor, chunkCountsWide
+function R.ChunkCounts(wide)
     local d = _G.AuctionFlipperData
-    if classCountsFor ~= d or not classCounts then
-        classCounts, classCountsFor = {}, d
+    wide = wide and true or false
+    if chunkCountsFor ~= d or chunkCountsWide ~= wide or not chunkCounts then
+        chunkCounts, chunkCountsFor, chunkCountsWide = {}, d, wide
         for itemID in pairs(d and d.items or {}) do
-            local _, classID = R.ItemType(itemID)
-            if classID ~= nil then classCounts[classID] = (classCounts[classID] or 0) + 1 end
+            local key = R.Chunk(itemID, wide)
+            if key then chunkCounts[key] = (chunkCounts[key] or 0) + 1 end
         end
     end
-    return classCounts
+    return chunkCounts
 end
 
 function R.IsGear(itemID)
@@ -529,7 +543,7 @@ function R.Entries(res)
         if not r.mine then
             local qty = math.max(1, r.qty or 1)
             -- the game's price is per item in both kinds of result; qty is how many at that price
-            entries[#entries + 1] = { unit = r.price, qty = qty, row = r }
+            entries[#entries + 1] = { unit = r.price, qty = qty, row = r, commodity = res.commodity and true or false }
         end
     end
     table.sort(entries, function(a, b) return a.unit < b.unit end)
@@ -537,8 +551,9 @@ function R.Entries(res)
 end
 
 -- The live scan's watch lists ----------------------------------------------------------------
--- Every item the rule could ever say yes to, best prospects first. Items the hourly
--- snapshot already showed with a low listing go to the front.
+-- Every item the rule could ever say yes to, best prospects first: items you have already
+-- made money on (most profit first), then items the hourly snapshot showed with a low
+-- listing, then by price and sales.
 --   kind "single" (default): one-per-listing items (recipes, bags, ...) for the Deals view
 --   kind "bulk": stackable trade goods (ore, herbs, cloth, leather ...) for the Bulk view,
 --                or every stackable when the "other stackables" box is ticked
@@ -558,8 +573,10 @@ function R.Watchlist(kind, noCap)
     local budget = gold * (s.maxItemShare or 0.25)
     local maxPrice = s.maxPrice or 0
 
+    local wins = AF.Ledger and AF.Ledger.Winners() or {}
     for itemID, row in pairs(d.items) do
         local ref, sold = row[1], row[3]
+        local added = false
         if row[6] == 1 and sold >= minSold and (row[7] == 1) ~= bulk then
             local group, classID = R.ItemType(itemID)
             local ok = classID ~= nil
@@ -585,12 +602,19 @@ function R.Watchlist(kind, noCap)
             end
             if ok then
                 local hot = row[4] <= ref * (1 - discount)
-                list[#list + 1] = { itemID = itemID, hot = hot, reset = isReset or nil,
+                added = true
+                list[#list + 1] = { itemID = itemID, hot = hot, reset = isReset or nil, win = wins[itemID],
                     score = ref * (bulk and sold or math.min(sold, 24)) }
             end
         end
+        -- a proven item is watched even on a slow day; the buying rule still has the last word
+        if wins[itemID] and not added and (row[7] == 1) ~= bulk
+            and (bulk or not s.itemTypes or s.itemTypes[(R.ItemType(itemID))] ~= false) then
+            list[#list + 1] = { itemID = itemID, hot = false, win = wins[itemID], score = 0 }
+        end
     end
     table.sort(list, function(a, b)
+        if (a.win or 0) ~= (b.win or 0) then return (a.win or 0) > (b.win or 0) end
         if a.hot ~= b.hot then return a.hot end
         if a.score ~= b.score then return a.score > b.score end
         return a.itemID < b.itemID

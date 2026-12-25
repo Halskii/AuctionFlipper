@@ -3,8 +3,8 @@ local R = AF.Ref
 
 local ROW_H = 22
 local MAX_ROWS = 40
-local HEADER_Y = -58   -- column headers (inside the Deals view)
-local ROWS_Y = -74     -- first row (inside the Deals view)
+local HEADER_Y = -82   -- column headers (inside the Deals view)
+local ROWS_Y = -98     -- first row (inside the Deals view)
 local FOOTER_H = 24
 local GetInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
 
@@ -324,6 +324,34 @@ function AF:BuildDealsView(p, v)
         end)
     v.affordCheck:SetPoint("LEFT", v.gearCheck.spacer, "RIGHT", 14, 0)
 
+    -- Third row: the deal popup (Popup.lua)
+    v.popupCheck = MakeCheck(v, "Pop up deals with a Buy button when the profit is at least (gold):",
+        "While a scan runs, a deal that would make you this much after the cut and deposit appears in its own small window. Single items are bought with one click. Stackables take two, because the game has to quote a price first. The scan waits while your mouse is on the popup. Drag it wherever you like.",
+        function(on)
+            AF.settings.popup = on
+            AF.Popup.skipped = {}
+            AF.Popup.Refresh()
+        end)
+    v.popupCheck:SetPoint("TOPLEFT", 6, -54)
+    local least = CreateFrame("EditBox", nil, v, "InputBoxTemplate")
+    least:SetSize(64, 20)
+    least:SetPoint("LEFT", v.popupCheck.spacer, "RIGHT", 6, 0)
+    least:SetAutoFocus(false)
+    least:SetMaxLetters(9)
+    local function applyLeast()
+        local text = (least:GetText() or ""):gsub("%s", "")
+        local g = text == "" and 0 or tonumber(text)
+        if not g or g < 0 then return end -- not a number (yet)
+        AF.settings.popupProfit = math.floor(g * 10000 + 0.5)
+        AF.Popup.Refresh()
+    end
+    -- unlike the max price this waits until you are done typing: "1" on the way to "10"
+    -- would pop up things you didn't ask for
+    least:SetScript("OnEditFocusLost", applyLeast)
+    least:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    least:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    v.popupBox = least
+
     function v:SyncControls()
         local s = AF.settings
         if not s then return end
@@ -340,6 +368,11 @@ function AF:BuildDealsView(p, v)
         end
         self.gearCheck:SetChecked(s.includeGear and true or false)
         self.affordCheck:SetChecked(s.affordOnly and true or false)
+        self.popupCheck:SetChecked(s.popup and true or false)
+        if not self.popupBox:HasFocus() then
+            self.popupBox:SetText(tostring((s.popupProfit or 0) / 10000))
+            self.popupBox:SetCursorPosition(0)
+        end
     end
 
     for _, col in ipairs(COLS) do
@@ -1006,6 +1039,7 @@ function AF:OnAuctionHouseShow()
     self:ApplyAHScale()
     if not self:CreateTab() then return end
     self.Market.OnOpen()
+    self.Popup.OnOpen()
     -- measure what the game charges for deposits (a few quotes, no cost)
     C_Timer.After(1.5, function()
         if AF.ahOpen then pcall(R.Calibrate) end
@@ -1032,6 +1066,7 @@ function AF:OnAuctionHouseClosed()
     self:StopLive(true)
     self.Craft.StopUpdate()
     self.Market.OnClose()
+    self.Popup.OnClose()
     self:HideTab(true)
 end
 

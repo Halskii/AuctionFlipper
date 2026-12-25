@@ -184,23 +184,26 @@ function AF:BuildBuyView(p, v)
             if row then rows = { row } end
         end
         if #rows == 0 then return end
-        if GetTime() - (v.resultAt or 0) <= 15 then
+        local fresh = GetTime() - (v.resultAt or 0) <= 15
+        for _, r in ipairs(rows) do fresh = fresh and M.Fresh(r) end
+        if fresh then
             M.BeginPurchase(res, 1, nil, rows)
             return
         end
-        -- The list has been on screen a while: listings come and go, and a bid on one that
-        -- has gone just fails. Reload it first and carry on with the same listings.
+        -- The list has been on screen a while, or something has browsed since (see M.Fresh):
+        -- listings come and go, and a bid on one that has gone just fails. Reload it first and
+        -- carry on with the same listings.
         local wanted, single = {}, (#rows == 1) and rows[1].price or nil
         for _, r in ipairs(rows) do wanted[r.auctionID or false] = true end
         v:Lookup(function()
-            local fresh = v.result
+            local now = v.result
             local still = {}
-            for _, r in ipairs(fresh and fresh.rows or {}) do
+            for _, r in ipairs(now and now.rows or {}) do
                 if not r.mine and wanted[r.auctionID or false] then still[#still + 1] = r end
             end
             if #still == 0 and single then
                 -- the same listing can come back under a new id: take the first at that price
-                for _, r in ipairs(fresh and fresh.rows or {}) do
+                for _, r in ipairs(now and now.rows or {}) do
                     if not r.mine and r.price == single then still[1] = r break end
                 end
             end
@@ -214,7 +217,7 @@ function AF:BuildBuyView(p, v)
             end
             v.picked = {}
             for _, r in ipairs(still) do v.picked[r] = true end
-            M.BeginPurchase(fresh, 1, nil, still)
+            M.BeginPurchase(now, 1, nil, still)
             v:Refresh()
         end)
     end)
@@ -395,7 +398,14 @@ function AF:BuildBuyView(p, v)
     function v:Assess()
         local res = self.result
         if not res or not self.target then self.assess = nil return end
-        local a = AF:Consider(self.target, AF.Ref.Entries(res), "live")
+        local entries, a = AF.Ref.Entries(res), nil
+        local traded = AF.traded and AF.traded[self.target]
+        if traded and traded >= (self.resultAt or 0) then
+            -- these listings are from before you bought or posted: don't put it back on the list
+            a = AF.Evaluate(self.target, entries)
+        else
+            a = AF:Consider(self.target, entries, "live")
+        end
         a.at = time()
         AF.lastVerdict = AF.lastVerdict or {}
         AF.lastVerdict[self.target] = a
@@ -572,6 +582,7 @@ function AF:BuildBuyView(p, v)
         self.loading = true
         self:Refresh()
         local target = self.target
+        M.DropSweep()
         M.Search(target, function(res)
             if self.target ~= target then return end -- you moved on to another item
             self.loading = false
@@ -589,7 +600,7 @@ function AF:BuildBuyView(p, v)
                 if self.assess and not self.assess.rejected then self:FillProfitable() return end
             end
             self:Refresh()
-        end)
+        end, true)
     end
 
     function v:UpdateEstimate()
@@ -699,13 +710,14 @@ function AF:BuildBuyView(p, v)
     -- a word if another request is still in flight. So those buttons are only live while
     -- the game is ready; that is usually a fraction of a second.
     function v:UpdateSendState()
-        local can = M.CanSend()
         local pend = M.pending
+        local can = M.CanSend() and not (pend and pend.checking)
         if pend and pend.state == "ready" then
             self.bar.confirm:SetEnabled(can)
             self.bar.confirm:SetText(can and "Confirm purchase" or "One moment...")
             -- the Buy button is the confirm button too, so the mouse can stay where it is
-            self.buyBtn:SetText(pend.batch and string.format("Confirm %d of %d", pend.index, pend.count) or "Confirm")
+            self.buyBtn:SetText(pend.checking and "Checking..."
+                or pend.batch and string.format("Confirm %d of %d", pend.index, pend.count) or "Confirm")
             self.buyBtn:SetEnabled(can)
             return
         end
@@ -843,6 +855,7 @@ function AF:OnMoneyChangedBuy()
 end
 
 function AF:OnPurchaseState()
+    AF.Popup.OnPurchase()
     local panel = self.tabPanel
     if not panel then return end
     local v = panel.views.buy
@@ -1034,7 +1047,7 @@ function AF:BuildSellView(p, v)
                 self.price:SetText(GoldText(self.suggested))
             end
             self:Refresh()
-        end)
+        end, true)
     end
 
     -- Works out the suggested price (from the live listings if we have them).

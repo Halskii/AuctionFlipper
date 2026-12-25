@@ -186,6 +186,9 @@ local function finish(result)
     local job = current
     current = nil
     if job then
+        for _, r in ipairs(result and result.rows or {}) do
+            r.itemKey, r.browses = result.itemKey, job.browses -- see M.Fresh
+        end
         local ok, err = pcall(job.cb, result)
         if not ok then AF:Print("search callback error: " .. tostring(err)) end
     end
@@ -218,7 +221,8 @@ function M.Quiet()
 end
 
 for name, seconds in pairs({
-    SendSearchQuery = 4, SendSellSearchQuery = 4, SendBrowseQuery = 4, RequestMoreBrowseResults = 4,
+    SendSearchQuery = 4, SendSellSearchQuery = 4, SendBrowseQuery = 4, SearchForItemKeys = 4,
+    RequestMoreBrowseResults = 4,
     PostItem = 4, PostCommodity = 4, CancelAuction = 4, PlaceBid = 4,
     StartCommoditiesPurchase = 30, -- a price is on screen, waiting for your click
     ConfirmCommoditiesPurchase = 4, CancelCommoditiesPurchase = 1,
@@ -230,6 +234,43 @@ for name, seconds in pairs({
     end
 end
 
+-- Posting from the normal Sell tab or another addon also takes the item off the Deals list.
+for _, name in ipairs({ "PostItem", "PostCommodity" }) do
+    if AH[name] and hooksecurefunc then
+        hooksecurefunc(AH, name, function(loc)
+            local ok, itemID = pcall(C_Item.GetItemID, loc)
+            if ok then AF:Traded(itemID) end
+        end)
+    end
+end
+
+-- The game sells a single item only while its listing is among the search results it holds,
+-- and every browse (the scan's price checks and sweeps, the normal Browse tab, another addon)
+-- throws those away. A bid placed after that is ignored without a word: no error, no answer.
+-- So each listing remembers how many browses had gone out when it was looked up, and has to
+-- be looked up again before it can be bought if there have been more since.
+local browses = 0
+local sent = {} -- the last few requests, whoever made them (for the purchase log below)
+for name, browse in pairs({
+    SendBrowseQuery = true, RequestMoreBrowseResults = true, SearchForItemKeys = true, SearchForFavorites = true,
+    ReplicateItems = true,
+    SendSearchQuery = false, SendSellSearchQuery = false, RefreshItemSearchResults = false,
+    QueryOwnedAuctions = false, QueryBids = false,
+}) do
+    if AH[name] and hooksecurefunc then
+        hooksecurefunc(AH, name, function()
+            if browse then browses = browses + 1 end
+            sent[#sent + 1] = { name, GetTime() }
+            if #sent > 6 then table.remove(sent, 1) end
+        end)
+    end
+end
+
+-- Would the game take a bid on this listing (a row from a search) right now?
+function M.Fresh(row)
+    return row ~= nil and row.browses == browses
+end
+
 -- A purchase that is being priced, waiting for your Confirm click, or on its way.
 local function PurchaseActive()
     local p = M.pending
@@ -238,10 +279,17 @@ end
 
 pump = function()
     if current or #queue == 0 or not AF.ahOpen then return end
+    local urgent = queue[1].urgent
     -- Nothing else goes out while you are buying: a request sent while the game is still
     -- busy with another one is dropped without a word, and a dropped purchase is the one
-    -- that matters. Searches carry on as soon as the purchase is over.
-    if PurchaseActive() then return end
+    -- that matters. Searches carry on as soon as the purchase is over. The one exception is
+    -- looking up the very listing you are about to confirm.
+    local p = PurchaseActive() and M.pending
+    if p and not (urgent and p.state == "ready" and not p.commodity) then return end
+    if not urgent and M.Held and M.Held() then -- the deal popup (Popup.lua) is about to be clicked
+        C_Timer.After(0.25, pump)
+        return
+    end
     if not Ready() then
         -- the game says when it is ready again (event below); this is only a safety net
         C_Timer.After(0.25, pump)
@@ -256,6 +304,7 @@ pump = function()
         SendBrowseMore(job)
         return
     end
+    job.browses = browses
     local ok, err = Send(AH.SendSearchQuery, job.key, Sorts(), true)
     if not ok then
         AF:Print("search error: " .. tostring(err))
@@ -269,6 +318,14 @@ end
 
 AF:RegisterEvent("AUCTION_HOUSE_THROTTLED_SYSTEM_READY", function() pump() end)
 
+-- urgent: for what you are about to buy or sell. Goes ahead of everything that is waiting,
+-- also while the rest is held back for the popup.
+local function Enqueue(job, urgent)
+    job.urgent = urgent
+    table.insert(queue, urgent and 1 or #queue + 1, job)
+    pump()
+end
+
 -- The game files gear under an item key that carries its item level and its random
 -- suffix ("of the Bear"), and a search by the bare item id finds none of it. Browsing
 -- returns the real keys, so every key seen there is remembered and used for searches.
@@ -276,18 +333,62 @@ M.itemKeys = {}     -- [itemID] = { { key = itemKey, min = lowest price }, ... }
 M.noKeys = {}       -- [itemID] = true: looked for keys by name this visit and found none
 local MAX_VARIANTS = 8 -- versions of one piece of gear looked up per search (cheapest first)
 
+-- Keys are saved between sessions, because learning them takes sweeping the whole gear part
+-- of the auction house. Stored as "level:suffix,level:suffix" per item.
+local function KeyBook()
+    local realm = AF:RealmData()
+    realm.keys = realm.keys or {}
+    return realm.keys
+end
+
+-- { [corner] = { t = when it was last swept, rows } }
+function M.Sweeps()
+    local realm = AF:RealmData()
+    realm.sweeps = realm.sweeps or {}
+    return realm.sweeps
+end
+
+local function Remember(itemID, list)
+    local d = AF.Ref.Get(itemID)
+    if not d or (d.sold or 0) < 1 then return end -- never worth watching
+    local gear = AF.Ref.IsGear(itemID)
+    local book = KeyBook()
+    local text = book[itemID] or ""
+    for _, k in ipairs(list) do
+        local level, suffix = k.key.itemLevel or 0, k.key.itemSuffix or 0
+        if gear or level ~= 0 or suffix ~= 0 then
+            local one = level .. ":" .. suffix
+            if not ("," .. text .. ","):find("," .. one .. ",", 1, true) then
+                text = text == "" and one or (text .. "," .. one)
+            end
+        end
+    end
+    if text ~= "" then book[itemID] = text end
+end
+
+-- Every key an item is known to be listed under, or nil for gear nobody has seen yet.
+function M.KeysFor(itemID)
+    local text = KeyBook()[itemID]
+    if not text then
+        if AF.Ref.IsGear(itemID) then return nil end
+        return { { itemID = itemID, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 } }
+    end
+    local keys = {}
+    for level, suffix in text:gmatch("(%-?%d+):(%-?%d+)") do
+        keys[#keys + 1] = { itemID = itemID, itemLevel = tonumber(level), itemSuffix = tonumber(suffix), battlePetSpeciesID = 0 }
+    end
+    return keys
+end
+
 -- Looks up several versions of one item and hands back all their listings as one list.
-local function SearchVariants(itemID, known, callback)
+local function SearchVariants(itemID, known, callback, urgent)
     local n = math.min(#known, MAX_VARIANTS)
     local merged = { itemID = itemID, commodity = false, rows = {}, variants = #known }
     local i, any = 0, false
     local function step(res)
         if res then
             any = true
-            for _, r in ipairs(res.rows) do
-                r.itemKey = res.itemKey
-                merged.rows[#merged.rows + 1] = r
-            end
+            for _, r in ipairs(res.rows) do merged.rows[#merged.rows + 1] = r end
         end
         i = i + 1
         if i > n then
@@ -295,10 +396,33 @@ local function SearchVariants(itemID, known, callback)
             callback(any and merged or nil)
             return
         end
-        queue[#queue + 1] = { key = known[i].key, cb = function(r) step(r or false) end }
-        pump()
+        Enqueue({ key = known[i].key, cb = function(r) step(r or false) end }, urgent)
     end
     step(nil)
+end
+
+-- Like M.Search, for judging a possible deal: only versions listed under `line` are looked
+-- up. The others can't matter beyond their lowest price, which the last browse already gave.
+function M.SearchLow(itemID, line, callback, urgent)
+    local known = M.itemKeys[itemID]
+    local low, others = {}, {}
+    for _, k in ipairs(known or {}) do
+        local t = (k.min < line and #low < MAX_VARIANTS) and low or others
+        t[#t + 1] = k
+    end
+    if #low == 0 or #others == 0 then return M.Search(itemID, callback, urgent) end
+    SearchVariants(itemID, low, function(res)
+        if res then
+            res.variants = #known
+            for _, k in ipairs(others) do
+                if k.min < math.huge then
+                    res.rows[#res.rows + 1] = { price = k.min, qty = 1, mine = k.mine, itemKey = k.key }
+                end
+            end
+            table.sort(res.rows, function(a, b) return a.price < b.price end)
+        end
+        callback(res)
+    end, urgent)
 end
 
 -- target: an itemID, or an itemKey table.
@@ -307,31 +431,29 @@ end
 -- price (for single items: how many identical auctions the game grouped into the row).
 -- For gear with several versions the rows of all of them come back together
 -- (result.variants = how many versions exist) and each row carries its own itemKey.
-function M.Search(target, callback)
+-- urgent (optional): see Enqueue.
+function M.Search(target, callback, urgent)
     if type(target) == "table" then
-        queue[#queue + 1] = { key = target, cb = callback }
-        pump()
+        Enqueue({ key = target, cb = callback }, urgent)
         return
     end
     local known = M.itemKeys[target]
     if known and #known > 1 then
-        SearchVariants(target, known, callback)
+        SearchVariants(target, known, callback, urgent)
         return
     end
     if not known and not M.noKeys[target] and M.CanBrowse() and AF.Ref.IsGear(target) then
         -- gear we have no key for yet: find its versions by name, then search them
         local name = GetItemInfo(target)
         if name then
-            queue[#queue + 1] = { browse = true, searchString = name, cb = function()
+            Enqueue({ browse = true, searchString = name, cb = function()
                 if not M.itemKeys[target] then M.noKeys[target] = true end
-                M.Search(target, callback)
-            end }
-            pump()
+                M.Search(target, callback, urgent)
+            end }, urgent)
             return
         end
     end
-    queue[#queue + 1] = { key = known and known[1].key or AH.MakeItemKey(target), cb = callback }
-    pump()
+    Enqueue({ key = known and known[1].key or AH.MakeItemKey(target), cb = callback }, urgent)
 end
 
 AF:RegisterEvent("COMMODITY_SEARCH_RESULTS_UPDATED", function(_, itemID)
@@ -395,8 +517,10 @@ local function BrowseEnd(job, ok, why)
     if current == job or (current and current.job == job) then current = nil end
     if ok then
         -- remember the real key(s) of everything seen, cheapest version first
+        for _, id in ipairs(job.items or {}) do M.itemKeys[id] = nil end -- asked about; may not be listed any more
         for id, list in pairs(job.keys) do
             table.sort(list, function(a, b) return a.min < b.min end)
+            Remember(id, list)
             M.itemKeys[id] = list
             M.noKeys[id] = nil
         end
@@ -419,9 +543,14 @@ SendBrowse = function(job)
     if browsing then BrowseEnd(browsing, false, "interrupted") end
     browsing, current = job, job
     job.seq, job.prices, job.keys, job.rows, job.waiting = 1, {}, {}, 0, true
-    local query = { searchString = job.searchString or "", sorts = Sorts(), filters = BrowseFilters() }
-    if job.classID then query.itemClassFilters = { { classID = job.classID } } end
-    local ok = Send(AH.SendBrowseQuery, query)
+    local ok
+    if job.want then
+        ok = Send(AH.SearchForItemKeys, job.want, Sorts())
+    else
+        local query = { searchString = job.searchString or "", sorts = Sorts(), filters = BrowseFilters() }
+        if job.filter then query.itemClassFilters = { job.filter } end
+        ok = Send(AH.SendBrowseQuery, query)
+    end
     if not ok then BrowseEnd(job, false) return end
     BrowseWatchdog(job)
 end
@@ -449,7 +578,8 @@ local function BrowseAdd(job, list)
                 known = {}
                 job.keys[id] = known
             end
-            known[#known + 1] = { key = r.itemKey, min = (price and price > 0) and price or math.huge }
+            known[#known + 1] = { key = r.itemKey, min = (price and price > 0) and price or math.huge,
+                mine = r.containsOwnerItem and true or false }
             if price and price > 0 then
                 local old = job.prices[id]
                 if not old or price < old then job.prices[id] = price end
@@ -467,16 +597,42 @@ local function BrowsePage(job)
     local ok, full = pcall(AH.HasFullBrowseResults)
     if not ok then BrowseEnd(job, false) return end
     if full then BrowseEnd(job, true) return end
-    queue[#queue + 1] = { more = true, job = job }
+    if job.dropped then BrowseEnd(job, false, "interrupted") return end
+    table.insert(queue, job.urgent and 1 or #queue + 1, { more = true, job = job, urgent = job.urgent })
     C_Timer.After(0.05, pump)
 end
 
--- callback(prices, rows): prices[itemID] = lowest listed price of one, for every item of
--- the class that has listings; rows = how many rows the game returned.
+-- filter: { classID, subClassID, inventoryType }, the last two optional.
+-- callback(prices, rows): prices[itemID] = lowest listed price of one, for every matching
+-- item that has listings; rows = how many rows the game returned.
 -- On failure: callback(nil, 0, why), why = "interrupted" if another browse took its place.
-function M.Browse(classID, callback)
-    queue[#queue + 1] = { browse = true, classID = classID, cb = callback }
-    pump()
+function M.Browse(filter, callback)
+    Enqueue({ browse = true, filter = filter, cb = callback })
+end
+
+-- The scan was stopped, or you are about to buy something: give up the pages still to come of
+-- a sweep or price check, so nothing waits for them and they don't undo your lookup (see
+-- M.Fresh). The scan does it again later. Looking gear up by name is part of a lookup: it stays.
+function M.DropSweep()
+    local job = browsing
+    if not job or job.searchString then return end
+    job.dropped = true
+    if job.waiting then return end -- ends when the page on its way arrives
+    for i = #queue, 1, -1 do
+        if queue[i].job == job then table.remove(queue, i) end
+    end
+    BrowseEnd(job, false, "interrupted")
+end
+
+-- Whether the game can be asked for the lowest prices of a chosen list of items.
+function M.CanSearchKeys()
+    return M.CanBrowse() and not M.keysBroken and AH.SearchForItemKeys ~= nil
+end
+
+-- Lowest prices of up to 100 item keys in one request; same callback as M.Browse.
+-- items: the itemIDs those keys belong to (all known keys of each).
+function M.SearchKeys(keys, items, callback)
+    Enqueue({ browse = true, want = keys, items = items, cb = callback })
 end
 
 AF:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED", function()
@@ -539,6 +695,11 @@ end
 -- sent ... once per listing: the game takes one purchase per real click, so each one
 -- still needs its own click, but nothing has to be re-selected in between.
 
+--
+-- The game blocks a purchase (ADDON_ACTION_BLOCKED) when the click has done other things
+-- first, such as redrawing a window. So in a click the call to the game comes before
+-- everything that can wait: no redraw, no pcall and no other lookups ahead of it.
+
 M.pending = nil
 
 local function purchaseChanged()
@@ -546,79 +707,206 @@ local function purchaseChanged()
     if not PurchaseActive() then C_Timer.After(0.05, pump) end -- let waiting searches go again
 end
 
--- If the game never answers (the request was dropped, or the listing vanished), say so
--- instead of sitting on "sent" for ever.
+-- The last few purchases and everything the game said about them, kept in the saved data, so
+-- that one that goes wrong can be looked into afterwards.
+local LOG_SIZE = 12
+local log, logAt, logUntil
+
+local function StartLog(p)
+    local realm = AF:RealmData()
+    realm.buyLog = realm.buyLog or {}
+    logAt, logUntil = GetTime(), math.huge
+    log = { at = time(), item = p.itemID, qty = p.qty, price = p.total, from = p.from, said = {} }
+    if not p.commodity then log.auction = p.auctionID end
+    local before = {}
+    for i, r in ipairs(sent) do before[i] = string.format("%s %.1fs", r[1], logAt - r[2]) end
+    log.before = table.concat(before, ", ")
+    realm.buyLog[#realm.buyLog + 1] = log
+    if #realm.buyLog > LOG_SIZE then table.remove(realm.buyLog, 1) end
+end
+
+-- The part of the log that has to wait until the purchase has been sent.
+local function LogListing(entry, auctionID)
+    local ok, info = pcall(AH.GetAuctionInfoByID, auctionID)
+    entry.known = ok and info ~= nil -- did the game know this listing?
+end
+
+local function EndLog(result)
+    if log and not log.result then log.result, logUntil = result, GetTime() + 2 end
+end
+
+local ear = CreateFrame("Frame")
+for _, event in ipairs({ "AUCTION_HOUSE_PURCHASE_COMPLETED", "AUCTION_HOUSE_SHOW_ERROR", "AUCTION_HOUSE_SHOW_NOTIFICATION",
+    "AUCTION_HOUSE_THROTTLED_MESSAGE_SENT", "AUCTION_HOUSE_THROTTLED_MESSAGE_QUEUED",
+    "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED", "AUCTION_HOUSE_THROTTLED_MESSAGE_RESPONSE_RECEIVED",
+    "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED",
+    "ITEM_PURCHASED", "COMMODITY_PURCHASED", "AUCTION_CANCELED", "UI_ERROR_MESSAGE", "PLAYER_MONEY",
+    "ADDON_ACTION_BLOCKED", "ADDON_ACTION_FORBIDDEN" }) do
+    pcall(ear.RegisterEvent, ear, event)
+end
+ear:SetScript("OnEvent", function(_, event, a, b)
+    if not log or GetTime() > logUntil or #log.said >= 30 then return end
+    local line = string.format("%.1f %s", GetTime() - logAt, event)
+    if a ~= nil then line = line .. " " .. tostring(a) end
+    if b ~= nil then line = line .. " " .. tostring(b) end
+    log.said[#log.said + 1] = line
+    -- comes while the blocked call is still running, so this names the line that made it
+    if event:find("^ADDON_ACTION") and debugstack and not log.stack then log.stack = debugstack(2, 10, 0) end
+end)
+
 local purchaseDone -- defined below
 
-local function PurchaseWatchdog(p, state, why)
+-- If the game doesn't answer, say so instead of sitting on "sent" for ever.
+local function PurchaseWatchdog(p, state, seconds)
     p.seq = (p.seq or 0) + 1
     local seq = p.seq
-    C_Timer.After(8, function()
+    C_Timer.After(seconds or 8, function()
         if M.pending ~= p or p.state ~= state or p.seq ~= seq then return end
-        if state == "sent" then
-            purchaseDone(false, why)
-        else
-            p.state, p.why = "failed", why
-            AF:Print(why)
+        if state == "pricing" then
+            p.state, p.why = "failed", "The auction house didn't give a price. Try again."
+            p.short = "the game didn't give a price."
+            AF:Print(p.why)
+            EndLog(p.why)
             purchaseChanged()
+            return
+        end
+        local spent = (p.money or 0) - GetMoney()
+        if spent == p.total then
+            purchaseDone(true) -- paid for: only the answer went missing
+        elseif spent ~= 0 then
+            purchaseDone(false, "the auction house didn't answer, but your gold has changed. Check your mailbox before you try again.",
+                "check your mailbox first.")
+        elseif p.dropped then
+            purchaseDone(false, "the auction house was busy and dropped the request. No gold was spent, so just try again.",
+                "the auction house was busy.")
+        else
+            purchaseDone(false, "the auction house didn't answer. No gold was spent.", "the game didn't answer.")
         end
     end)
 end
 
--- Call from a click. For commodities this asks the server for a firm price;
--- for single items `row` is the listing to buy, or `rows` a list of listings to buy one
--- after another (one unit of each). Returns true if it started.
-function M.BeginPurchase(result, qty, row, rows)
+-- Something has browsed the auction house since this listing was looked up, so the game would
+-- ignore a bid on it. Looks it up again; your next click can then buy it.
+local function LookAgain(p)
+    local row = p.row
+    p.checking = true
+    M.Search(row and row.itemKey or p.itemID, function(res)
+        if M.pending ~= p or p.state ~= "ready" then return end
+        p.checking = nil
+        local byID = {}
+        for _, r in ipairs(res and res.rows or {}) do byID[r.auctionID or 0] = r end
+        for i, b in ipairs(p.batch or {}) do p.batch[i] = byID[b.auctionID] or b end
+        local found = byID[p.auctionID]
+        if not found and not p.batch then
+            -- the same listing can come back under a new id: take the first at that price
+            for _, r in ipairs(res and res.rows or {}) do
+                if not r.mine and r.price == p.price then found = r break end
+            end
+        end
+        if found then
+            p.row, p.auctionID = found, found.auctionID
+            AF:Print("Checked that listing again: it is still there. Click Confirm to buy it.")
+        elseif res then
+            p.state = "sent"
+            purchaseDone(false, "that listing is gone.", "that listing is gone.")
+            return
+        else
+            AF:Print("The auction house didn't answer. Click Confirm again.")
+        end
+        purchaseChanged()
+    end, true)
+    purchaseChanged()
+end
+
+-- Sets a purchase up in M.pending. Sends nothing and redraws nothing.
+local function NewPurchase(result, qty, row, rows)
     if PurchaseActive() then
         AF:Print("Finish or cancel the current purchase first.")
-        return false
+        return
     end
     if result.commodity then
         if not M.CanSend() then
             AF:Print("The auction house is busy for a moment. Click Buy again.")
-            return false
+            return
         end
-        AH.StartCommoditiesPurchase(result.itemID, qty)
-        M.pending = { commodity = true, itemID = result.itemID, qty = qty, state = "pricing" }
-        PurchaseWatchdog(M.pending, "pricing", "The auction house didn't give a price. Try again.")
+        M.pending = { commodity = true, itemID = result.itemID, from = result.from, qty = qty, state = "pricing" }
     else
         local list = rows or (row and { row }) or {}
-        if #list == 0 then return false end
+        if #list == 0 then return end
         local batch, sum = {}, 0
         for _, r in ipairs(list) do
-            batch[#batch + 1] = { auctionID = r.auctionID, price = r.price }
+            batch[#batch + 1] = r
             sum = sum + r.price
         end
         local first = batch[1]
         M.pending = {
             -- a row is one or more identical auctions at this price EACH; a bid buys one of them
-            commodity = false, itemID = result.itemID, qty = 1, auctionID = first.auctionID,
+            commodity = false, itemID = result.itemID, from = result.from, qty = 1, row = first, auctionID = first.auctionID,
             unit = first.price, total = first.price, price = first.price, state = "ready",
             batch = #batch > 1 and batch or nil, index = 1, count = #batch, batchTotal = sum,
             bought = 0, spent = 0, missed = 0,
         }
     end
     M.pending.readyAt = GetTime()
+    return M.pending
+end
+
+local function AskPrice(p)
+    StartLog(p)
+    PurchaseWatchdog(p, "pricing")
+    AH.StartCommoditiesPurchase(p.itemID, p.qty)
+end
+
+-- Call from a click. For commodities this asks the server for a firm price;
+-- for single items `row` is the listing to buy, or `rows` a list of listings to buy one
+-- after another (one unit of each). Returns true if it started.
+function M.BeginPurchase(result, qty, row, rows)
+    local p = NewPurchase(result, qty, row, rows)
+    if not p then return false end
+    if p.commodity then AskPrice(p) end
     purchaseChanged()
+    return true
+end
+
+-- Call from a click. The same, but a single item is bought at once, by this very click.
+-- own(p) is told about the purchase before anything is sent, because the game can refuse it
+-- while the call is still running. It must not redraw anything.
+function M.BuyNow(result, qty, row, own)
+    local p = NewPurchase(result, qty, row)
+    if not p then return false end
+    own(p)
+    if p.commodity then
+        AskPrice(p)
+        purchaseChanged()
+    else
+        M.ConfirmPurchase()
+    end
     return true
 end
 
 -- Call from a click on the Confirm button.
 function M.ConfirmPurchase()
     local p = M.pending
-    if not p or p.state ~= "ready" then return end
+    if not p or p.state ~= "ready" or p.checking then return end
     if not M.CanSend() then
         -- sending now would be dropped; the button is normally greyed out until this passes
         AF:Print("The auction house is busy for a moment. Click Confirm again.")
         return
     end
+    if not p.commodity and not M.Fresh(p.row) then
+        LookAgain(p)
+        return
+    end
+    p.state, p.money, p.dropped = "sent", GetMoney(), nil
+    PurchaseWatchdog(p, "sent")
     if p.commodity then
         AH.ConfirmCommoditiesPurchase(p.itemID, p.qty)
     else
-        AH.PlaceBid(p.auctionID, p.price)
+        StartLog(p)
+        local entry, auctionID = log, p.auctionID
+        AH.PlaceBid(auctionID, p.price)
+        LogListing(entry, auctionID)
     end
-    p.state = "sent"
-    PurchaseWatchdog(p, "sent", "The auction house didn't confirm the purchase: the listing was probably just bought. Check your bags before trying again.")
     purchaseChanged()
 end
 
@@ -626,14 +914,21 @@ function M.CancelPurchase()
     local p = M.pending
     if p and p.commodity and p.state ~= "sent" and p.state ~= "done" and AH.CancelCommoditiesPurchase then
         AH.CancelCommoditiesPurchase()
+        EndLog("cancelled")
     end
     M.pending = nil
     purchaseChanged()
 end
 
-purchaseDone = function(success, why)
+-- why: what went wrong, for the chat window; short: the same in a few words, for the popup.
+purchaseDone = function(success, why, short)
     local p = M.pending
     if not p or p.state ~= "sent" then return end
+    if not success then
+        why = why or "the auction house refused it, most likely because someone else was faster."
+        p.short = short or "someone else was faster."
+    end
+    EndLog(success and "bought" or why)
     local link = select(2, GetItemInfo(p.itemID)) or ("item " .. p.itemID)
     if p.batch then
         -- one listing of a batch is settled: log it, then line up the next
@@ -642,17 +937,17 @@ purchaseDone = function(success, why)
             M.RecordPurchase(p.itemID, 1, p.total or 0)
         else
             p.missed = p.missed + 1
-            AF:Print(string.format("Listing %d of %d (%s) couldn't be bought, probably just sold. Moving on.", p.index, p.count,
-                AF.FormatMoney(p.total or 0)))
+            AF:Print(string.format("Listing %d of %d (%s) wasn't bought: %s", p.index, p.count, AF.FormatMoney(p.total or 0), why))
         end
         if p.index < p.count then
             p.index = p.index + 1
             local nextOne = p.batch[p.index]
-            p.auctionID, p.unit, p.total, p.price = nextOne.auctionID, nextOne.price, nextOne.price, nextOne.price
+            p.row, p.auctionID = nextOne, nextOne.auctionID
+            p.unit, p.total, p.price = nextOne.price, nextOne.price, nextOne.price
             p.state = "ready"
         else
             p.state = p.bought > 0 and "done" or "failed"
-            p.why = "None of those listings could be bought: they were probably just bought by someone else."
+            p.why = "None of those listings could be bought. The last one: " .. (why or "")
             AF:Print(string.format("Bought %d of %d %s for %s.", p.bought, p.count, link, AF.FormatMoney(p.spent)))
         end
         purchaseChanged()
@@ -664,7 +959,7 @@ purchaseDone = function(success, why)
         AF:Print(string.format("Bought %dx %s for %s.", p.qty, link, AF.FormatMoney(p.total or 0)))
     else
         p.state = "failed"
-        p.why = why or "Purchase failed: the listing was probably just bought by someone else."
+        p.why = "Not bought: " .. why
         AF:Print(p.why)
     end
     purchaseChanged()
@@ -682,8 +977,9 @@ end)
 AF:RegisterEvent("COMMODITY_PRICE_UNAVAILABLE", function()
     local p = M.pending
     if p and p.state == "pricing" then
-        p.state = "failed"
-        AF:Print("That quantity isn't available any more.")
+        p.state, p.why, p.short = "failed", "That quantity isn't available any more.", "that many aren't available any more."
+        AF:Print(p.why)
+        EndLog(p.why)
         purchaseChanged()
     end
 end)
@@ -694,10 +990,52 @@ AF:RegisterEvent("AUCTION_HOUSE_PURCHASE_COMPLETED", function()
     local p = M.pending
     if p and not p.commodity then purchaseDone(true) end
 end)
--- the game's own "that didn't work" for auction actions (listing gone, not enough gold...)
-AF:RegisterEvent("AUCTION_HOUSE_SHOW_ERROR", function()
+
+-- The game's own "that didn't work" for auction actions (listing gone, not enough gold...).
+-- It comes as an auction house error or only as the red text in the middle of the screen.
+local function Refused(text)
     local p = M.pending
-    if p and not p.commodity and p.state == "sent" then purchaseDone(false) end
+    if not p or p.commodity or p.state ~= "sent" then return end
+    if not text or text == "" then purchaseDone(false) return end
+    purchaseDone(false, "the auction house says \"" .. text .. "\"", text)
+end
+local REFUSALS = {}
+for _, name in ipairs({ "ERR_ITEM_NOT_FOUND", "ERR_AUCTION_DATABASE_ERROR", "ERR_AUCTION_HIGHER_BID", "ERR_AUCTION_BID_OWN",
+    "ERR_AUCTION_BID_INCREMENT", "ERR_AUCTION_MIN_BID", "ERR_NOT_ENOUGH_MONEY", "ERR_ITEM_MAX_COUNT",
+    "ERR_AUCTION_HOUSE_BUSY", "ERR_AUCTION_HOUSE_UNAVAILABLE", "ERR_HAS_RESTRICTION", "ERR_RESTRICTED_ACCOUNT_TRIAL" }) do
+    if _G[name] then REFUSALS[_G[name]] = true end
+end
+AF:RegisterEvent("AUCTION_HOUSE_SHOW_ERROR", function(_, code)
+    local util = _G.AuctionHouseUtil
+    Refused(util and util.GetErrorText and util.GetErrorText(code))
+end)
+AF:RegisterEvent("UI_ERROR_MESSAGE", function(_, _, text)
+    if REFUSALS[text] then Refused(text) end
+end)
+for _, event in ipairs({ "ADDON_ACTION_BLOCKED", "ADDON_ACTION_FORBIDDEN" }) do
+    AF:RegisterEvent(event, function(_, addon)
+        local p = M.pending
+        if addon ~= ADDON or not p then return end
+        if p.state == "sent" then
+            p.blocked = true
+            purchaseDone(false, "the game blocked the request. No gold was spent.", "the game blocked the request.")
+        elseif p.state == "pricing" then
+            p.state, p.blocked = "failed", true
+            p.why, p.short = "The game blocked the request for a price.", "the game blocked the request."
+            AF:Print(p.why)
+            EndLog(p.why)
+            purchaseChanged()
+        end
+    end)
+end
+-- A request was dropped because the game was busy. Probably the purchase, as nothing else is
+-- sent during one, but give the answer a moment in case it wasn't.
+AF:RegisterEvent("AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED", function()
+    local p = M.pending
+    if p and (p.state == "sent" or p.state == "pricing") then
+        p.dropped = true
+        PurchaseWatchdog(p, p.state, 3)
+    end
 end)
 
 -- Selling ---------------------------------------------------------------------------
@@ -919,13 +1257,20 @@ local ticker
 function M.OnOpen()
     wipe(queue)
     current = nil
+    browses = browses + 1 -- listings from an earlier visit have to be looked up again
     M.ResetBrowse()
     M.noKeys = {}
     M.owned = {}
     M.initialCheck = true
     M.RefreshOwned() -- one check right after the auction house opens
     if ticker then ticker:Cancel() end
+    local ticks = 0
     ticker = C_Timer.NewTicker(AF.settings.undercutInterval or 60, function()
+        -- each check can take 25 lookups, so a running scan gets most of that time
+        ticks = ticks + 1
+        if AF.live.running and ticks % 5 ~= 0 then return end
+        -- never in the middle of a purchase, or while the popup is waiting for your click
+        if PurchaseActive() or (M.Held and M.Held()) then ticks = ticks - 1 return end
         -- Only in the background while our tab is the one on screen, so our
         -- searches never fight with what you're browsing in the normal tabs.
         if AF.ahOpen and AF.settings.undercutCheck and AF.tabPanel and AF.tabPanel:IsShown() then
@@ -939,4 +1284,5 @@ function M.OnClose()
     wipe(queue)
     current = nil
     M.pending = nil
+    EndLog("auction house closed")
 end

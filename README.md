@@ -137,8 +137,8 @@ keeps one price per item, so every "of the Bear / of the Owl" version of a piece
 one usual price, the cheapest version's. And most gear barely sells: on a typical day
 about two thirds of the gear listed sells fewer than 5, which the rule requires. In
 game, gear is listed under keys that carry its level and suffix; the addon learns those
-from the class sweeps (or by name) and looks up all versions of a piece together, so the
-Buy view shows which version each listing is.
+from sweeps of the auction house (or by name), saves them between sessions, and looks up
+all versions of a piece together, so the Buy view shows which version each listing is.
 
 `/flip why` followed by a shift-clicked item prints what the price file says about it,
 its live listings, and every reason the rule says no.
@@ -192,12 +192,17 @@ Open the auction house and click the **Flipper** tab. Views: **Deals | Bulk |
 Crafts | Scorecard | Buy | Sell | Auctions**.
 
 - **Start live scan** checks the watched items over and over while the Flipper tab is
-  open. Each pass browses a whole item class at a time (the lowest price of every item
-  in it, about 50 items per request) and then looks up only the few items whose lowest
-  price is low enough to matter; the status line shows how long the last pass took. The
-  first sweep of a session is checked against a few direct lookups, and if the browse
-  calls are missing or their prices don't match, the scan falls back to checking items
-  one by one (slower, same results). When one passes the rule you hear a sound, get a chat
+  open. Items that have made you money overall (see the Scorecard) are checked first,
+  then items the price file showed low; that first group is checked again about every 15
+  seconds. The rest of the watch list follows, up to 100 items per request, and only an
+  item whose lowest price is low enough to matter gets a lookup of its own. The status
+  line shows how long the last pass took. With **Gear** on, the first scan also has to
+  learn how each piece is listed, a corner of the auction house at a time ("learning gear
+  listings"); that is saved, so later scans are faster. If the game doesn't answer the
+  quick price check, the scan sweeps the auction house instead, and failing that checks
+  items one by one (slower, same results). While a scan runs, your own auctions are
+  checked for undercuts every 5 minutes instead of every minute (`/flip check` does it
+  at once). When an item passes the rule you hear a sound, get a chat
   line and see it in Deals. Your own lookups always go ahead of the scan. Close the
   auction house with a scan running (a trip to the mailbox) and reopen it within 2
   minutes, and the scan carries on from where it was, back on the Flipper tab
@@ -207,6 +212,20 @@ Crafts | Scorecard | Buy | Sell | Auctions**.
 - **Deals** columns: Buy at, Usual, Sell at, Deposit, Profit, Return, Sold/day, Seen.
   Hover a row for the full sum. Filters: max price, rarity, item type, gear, and
   **Only what I can afford**. A deal that hasn't been re-seen for 20 minutes is dropped.
+  Buying or posting an item takes it off the list until a fresh lookup finds a deal again.
+- **Popup**: tick **Pop up deals with a Buy button** in Deals and type the least profit (in
+  gold) you want to hear about. While a scan runs, a deal that would make that much after
+  the cut and deposit appears in its own small window. A single item is bought with one
+  click, at the price shown. A stackable takes two clicks on the same button, because the
+  game quotes a firm price first. **Skip** hides that item at that price until you close
+  the auction house; it stays in the list. The scan waits ten seconds when a deal pops up,
+  and while your mouse is on the window. Go for it later than that and the listing is looked
+  up again first: the button reads **Checking...** for a moment, then **Buy**. (The game
+  ignores a purchase when anything has browsed the auction house since the listing was looked
+  up, and the scan browses all the time.) If a purchase fails, the window says why, checks
+  whether the listing is still there, and offers it again if it is. Resets never pop up. All
+  the Deals filters (max price, rarity, item type, gear, what you can afford) apply to it,
+  for stackables too, where the max price is for the whole group. Drag the window to move it.
 - **Bulk**: press **Scan trade goods**. It cycles through stackable trade goods (tick
   **Other stackables too** for potions, food and the rest) and lists every cheap group
   that passes: Units, Buy all for, Avg each, Sell each, Deposit, Profit, Return. Click a
@@ -281,6 +300,7 @@ percent (`/flip set minDiscount 30`).
     Market.lua      searching, buying, posting, cancelling, undercut checks
     Ledger.lua      purchase and sale records (from auction mail)
     Scanner.lua     live scan, full scan, the Deals list
+    Popup.lua       the deal popup with its Buy button
     UI.lua          tab, panel, Deals and Bulk views
     TradeUI.lua     Buy, Sell and Auctions views
     Scorecard.lua   Scorecard view

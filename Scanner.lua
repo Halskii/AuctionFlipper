@@ -54,8 +54,9 @@ function AF:Consider(itemID, entries, source)
     if v.rejected then
         if old then
             self.finds[itemID] = nil
-            -- it was a deal a moment ago and now it isn't: someone bought it (or we did)
-            if not old.bought then finds.gone = (finds.gone or 0) + 1 end
+            -- it was a deal a moment ago and now it isn't: someone else bought it (one you
+            -- buy yourself leaves the list through AF:Traded)
+            finds.gone = (finds.gone or 0) + 1
             self.findsDirty = true
         end
         return v, false
@@ -63,13 +64,28 @@ function AF:Consider(itemID, entries, source)
     local now = time()
     local isNew = not old or math.abs((old.buy or 0) - v.buy) > 0.5
     v.found = (old and not isNew) and old.found or now
-    v.bought = (old and not isNew) and old.bought or nil
     v.seen = now
     v.source = source
+    v.looked = GetTime()
+    -- the listing itself, so the popup can buy it without another lookup
+    v.row, v.commodity = entries[1].row, entries[1].commodity
     self.finds[itemID] = v
     self.findsDirty = true
     if isNew then finds.found = (finds.found or 0) + 1 end
     return v, isNew
+end
+
+-- You just bought or posted this item: it leaves the list until its listings are looked up
+-- again and still pass the rule.
+function AF:Traded(itemID)
+    if not itemID then return end
+    self.traded = self.traded or {}
+    self.traded[itemID] = GetTime()
+    if self.live.judged then self.live.judged[itemID] = nil end -- so the scan looks again
+    if not self.finds[itemID] then return end
+    self.finds[itemID] = nil
+    self.findsDirty = true
+    C_Timer.After(0, function() if AF.findsDirty then AF:Reanalyze() end end)
 end
 
 -- Chat line and sound for a new find, but only for one the lists will actually show:
@@ -104,10 +120,12 @@ end
 -- Would this find be on screen with the current filters? Returns true, or false and
 -- which filter hides it ("budget", "price", "rarity" or "type"). The chat alert and the
 -- lists both go by this, so they can't disagree.
-function AF:FindShown(v)
+-- everyFilter: hold stackables to the Deals filters too (the popup does). The Bulk view
+-- itself only filters them by your gold limit.
+function AF:FindShown(v, everyFilter)
     local s = self.settings
-    if not v.bulk then
-        -- cheap groups of stackables (Bulk view) are only filtered by your gold limit
+    if everyFilter or not v.bulk then
+        if not s.includeGear and R.IsGear(v.itemID) then return false, "type" end
         local group = R.ItemType(v.itemID)
         if not PassesRarity(s, v.itemID) then return false, "rarity" end
         if s.itemTypes and s.itemTypes[group] == false then return false, "type" end
@@ -169,6 +187,7 @@ function AF:Reanalyze()
     self.findsDirty = false
     self:UpdateStatus()
     if self.RefreshUI then self:RefreshUI() end
+    self.Popup.Refresh()
 end
 
 function AF:UpdateStatus()
@@ -214,6 +233,7 @@ local function LiveBlocked()
     -- while you are looking at an item to buy, nothing competes with your lookup or purchase
     local buy = AF.tabPanel.currentView == "buy" and AF.tabPanel.views.buy
     if buy and buy.target then return "while you are in Buy" end
+    if AF.Popup.Holding() then return "a deal is in the popup" end
     return nil
 end
 
@@ -223,88 +243,246 @@ local function ClassName(classID)
     return name or ("class " .. tostring(classID))
 end
 
--- Lays out one pass over the watch list.
--- Fast path: one browse per item class lists the lowest price of everything in it, a
--- page of ~50 items per request, and then only the items that are low enough get their
--- own lookup. A class is browsed only when that takes fewer requests than looking its
--- watched items up one by one. Without the browse calls, everything goes one by one.
+-- How a pass over the watch list works.
+--
+-- The game can look up the lowest price of up to 100 chosen items in one request, so the
+-- whole watch list takes a handful of requests, and only an item whose lowest price is low
+-- enough (and has changed since it was last judged) gets a lookup of its own.
+--   1. the priority batch: items that made money before (Scorecard), what is on screen, and
+--      items the price file already showed low. Repeated every few seconds.
+--   2. the rest of the watch list, 100 at a time
+--   3. a sweep or two of one corner of the auction house (say, leather boots). Gear is listed
+--      under keys that carry its level and suffix, and sweeps are how those keys are learned.
+--      They are saved, so this is only slow the first time.
+-- If the game won't do step 1 and 2, every corner with watched items is swept instead.
+local PRIORITY_EVERY = 15   -- seconds between checks of the priority batch
+local BATCH_KEYS = 100      -- the most the game takes in one request
+local SWEEP_EVERY = 1800    -- seconds before a corner is swept again (new suffixes appear)
+local SWEEP_PAGES = 12      -- pages of sweeping per pass
+local REJUDGE = { find = 45, single = 120, bulk = 45 } -- seconds a verdict holds at an unchanged price
+
+local function DealLine(itemID, kind)
+    local d = R.Get(itemID)
+    if not d then return nil end
+    local s = AF.settings
+    return d.ref * (1 - (kind == "bulk" and (s.bulkDiscount or 0.20) or (s.minDiscount or 0.25)))
+end
+
+-- Splits items (best first) into requests of at most BATCH_KEYS keys. Gear whose keys
+-- aren't known yet is left out: only a sweep can find it.
+local function KeyBatches(items)
+    local M = AF.Market
+    local batches, cur = {}, nil
+    for _, itemID in ipairs(items) do
+        local keys = M.KeysFor(itemID)
+        if keys then
+            if not cur or #cur.keys + #keys > BATCH_KEYS then
+                cur = { batch = true, items = {}, keys = {} }
+                batches[#batches + 1] = cur
+            end
+            cur.items[#cur.items + 1] = itemID
+            for i = 1, math.min(#keys, BATCH_KEYS) do cur.keys[#cur.keys + 1] = keys[i] end
+        end
+    end
+    return batches
+end
+
 function AF:LivePlan()
     local live = self.live
     local M = AF.Market
-    -- with class sweeps the whole list is watched; one by one, only the best watchMax
     local list = R.Watchlist(live.kind, M.CanBrowse())
     live.list = list
     live.pass = live.pass + 1
     live.passStart = GetTime()
     live.requests = 0
+    live.judged = live.judged or {}
+    live.always = {} -- judged again and again whatever the lowest price (reset candidates)
 
-    local todo, watched, byClass, order = {}, {}, {}, {}
-    live.always = {} -- looked up every pass whatever its lowest price (reset candidates)
+    local first, rest, watched = {}, {}, {}
     for _, e in ipairs(list) do
         watched[e.itemID] = true
         if e.reset then live.always[e.itemID] = true end
-        local _, classID = R.ItemType(e.itemID)
-        local group = byClass[classID]
-        if not group then
-            group = {}
-            byClass[classID] = group
-            order[#order + 1] = classID
-        end
-        group[#group + 1] = e.itemID
+        local t = (e.win or e.hot) and first or rest
+        t[#t + 1] = e.itemID
     end
     -- what is on screen is always re-checked, even if it has left the watch list
     for itemID, v in pairs(self.finds) do
         if not watched[itemID] and (v.bulk and true or false) == (live.kind == "bulk") then
-            todo[#todo + 1] = { itemID = itemID, cand = true }
+            first[#first + 1] = itemID
         end
     end
-    table.sort(order, function(a, b)
-        if #byClass[a] ~= #byClass[b] then return #byClass[a] > #byClass[b] end
-        return a < b
-    end)
-    local counts = M.CanBrowse() and R.ClassCounts() or nil
-    for _, classID in ipairs(order) do
-        local items = byClass[classID]
-        local known = counts and (counts[classID] or 0) or 0
-        if counts and math.ceil(known / M.BROWSE_PAGE) + 1 < #items then
-            todo[#todo + 1] = { browse = true, classID = classID, items = items, known = known }
-        else
-            for _, itemID in ipairs(items) do todo[#todo + 1] = { itemID = itemID } end
+
+    local todo = {}
+    live.priority = nil
+    if not M.CanBrowse() then
+        for _, t in ipairs({ first, rest }) do
+            for _, itemID in ipairs(t) do todo[#todo + 1] = { itemID = itemID } end
+        end
+        live.todo = todo
+        return
+    end
+
+    local byKeys = M.CanSearchKeys()
+    if byKeys then
+        local lead = KeyBatches(first)
+        live.priority = lead[1]
+        live.priorityAt = GetTime()
+        for _, b in ipairs(lead) do todo[#todo + 1] = b end
+        -- gear that made money before but whose keys aren't known yet: found by name
+        for i = #list, 1, -1 do
+            local e = list[i]
+            if e.win and not M.KeysFor(e.itemID) then table.insert(todo, 1, { itemID = e.itemID }) end
+        end
+        for _, b in ipairs(KeyBatches(rest)) do todo[#todo + 1] = b end
+    else
+        -- items that made money before still go first
+        for _, e in ipairs(list) do
+            if e.win then todo[#todo + 1] = { itemID = e.itemID } end
+        end
+    end
+
+    -- The corners with watched items in them
+    local chunks, order = {}, {}
+    local counts = R.ChunkCounts(M.wideSweeps)
+    for rank, e in ipairs(list) do
+        local key, filter = R.Chunk(e.itemID, M.wideSweeps)
+        if key then
+            local c = chunks[key]
+            if not c then
+                c = { browse = true, key = key, filter = filter, items = {}, known = counts[key] or 0, rank = rank, unknown = 0 }
+                chunks[key] = c
+                order[#order + 1] = c
+            end
+            c.items[#c.items + 1] = e.itemID
+            if not M.KeysFor(e.itemID) then c.unknown = c.unknown + 1 end
+        end
+    end
+    local sweeps = M.Sweeps()
+    if byKeys then
+        -- corners never seen first, the ones hiding the most watched gear in front
+        local now, due = time(), {}
+        live.unswept = 0
+        for _, c in ipairs(order) do
+            c.last = sweeps[c.key] and sweeps[c.key].t or 0
+            if now - c.last >= SWEEP_EVERY then due[#due + 1] = c end
+            if c.last == 0 and c.unknown > 0 then live.unswept = live.unswept + 1 end
+        end
+        table.sort(due, function(a, b)
+            local na, nb = a.last == 0 and a.unknown or 0, b.last == 0 and b.unknown or 0
+            if na ~= nb then return na > nb end
+            if a.last ~= b.last then return a.last < b.last end
+            return a.rank < b.rank
+        end)
+        local pages = 0
+        for _, c in ipairs(due) do
+            local rows = sweeps[c.key] and sweeps[c.key].rows or c.known
+            pages = pages + math.max(1, math.ceil(rows / M.BROWSE_PAGE))
+            if pages > SWEEP_PAGES and c ~= due[1] then break end
+            todo[#todo + 1] = c
+        end
+    else
+        for _, c in ipairs(order) do
+            if math.ceil(c.known / M.BROWSE_PAGE) + 1 < #c.items then
+                todo[#todo + 1] = c
+            else
+                for _, itemID in ipairs(c.items) do todo[#todo + 1] = { itemID = itemID } end
+            end
         end
     end
     live.todo = todo
 end
 
--- A class has been browsed: queue a lookup for everything in it that is low enough.
+-- Is this item worth a lookup of its own, given its lowest price right now?
+function AF:WorthALook(itemID, price)
+    local live, M = self.live, AF.Market
+    local find, last = self.finds[itemID], live.judged[itemID]
+    local same = last and last.price == price
+    local age = last and GetTime() - last.at or math.huge
+    if find then
+        if price and same and age < REJUDGE.find then
+            find.seen = time() -- still there at the same price
+            return false
+        end
+        return true
+    end
+    if not price then return false end
+    local line = DealLine(itemID, live.kind)
+    if not line then return false end
+    if price > line and not live.always[itemID] then return false end
+    if same and age < REJUDGE[live.kind == "bulk" and "bulk" or "single"] then return false end
+    if live.kind ~= "bulk" then
+        -- several versions already listed cheap: the price is falling, no need to look
+        local hold, cheap = R.Get(itemID).ref * (self.settings.holdShare or 0.9), 0
+        for _, k in ipairs(M.itemKeys[itemID] or {}) do
+            if k.min < hold then cheap = cheap + 1 end
+        end
+        if cheap > (self.settings.maxCheap or 3) then return false end
+    end
+    return true
+end
+
+-- The lowest prices of a batch or a corner are in: queue a lookup for what is low enough.
 function AF:LiveSwept(job, prices, rows, why)
     local live = self.live
     local M = AF.Market
-    local s = self.settings
     if not prices and why == "interrupted" then
-        -- another lookup needed the game's browse list: nothing is wrong, do this class again
+        -- another lookup needed the game's browse list: nothing is wrong, do this one again
         table.insert(live.todo, 1, job)
         return
     end
-    local function fallback(why)
-        if not M.browseBroken then
-            M.browseBroken = true
-            self:Print("The fast sweep " .. why .. ", so the scan goes item by item from here on (slower, same results).")
-        end
-        for i = #job.items, 1, -1 do table.insert(live.todo, 1, { itemID = job.items[i] }) end
+    local function replan(text)
+        self:Print(text)
+        live.todo, live.priority = {}, nil
     end
-    if not prices then return fallback("got no answer from the game") end
-    if rows == 0 and job.known >= 20 then return fallback("came back empty") end
 
-    local discount = live.kind == "bulk" and (s.bulkDiscount or 0.20) or (s.minDiscount or 0.25)
+    if not prices then
+        -- one unanswered request can be a hiccup; two in a row are not
+        live.unanswered = (live.unanswered or 0) + 1
+        if live.unanswered < 2 then
+            table.insert(live.todo, 1, job)
+            return
+        end
+    end
+    live.unanswered = 0
+
+    if job.batch then
+        if not M.keysChecked or not prices then
+            -- make sure the game really answers for the items asked about
+            local want, got = 0, 0
+            for _, itemID in ipairs(job.items) do
+                local d = R.Get(itemID)
+                if d and (d.listings or 0) >= 5 then
+                    want = want + 1
+                    if prices and prices[itemID] then got = got + 1 end
+                end
+            end
+            if not prices or (want >= 10 and got < want * 0.3) then
+                M.keysBroken = true
+                return replan("The game didn't answer the quick price check, so the scan sweeps the auction house instead (slower, same results).")
+            end
+            if want >= 10 then M.keysChecked = true end
+        end
+    else
+        if not prices or (rows == 0 and job.known >= 20) then
+            if not M.wideSweeps then
+                M.wideSweeps = true -- try whole item classes before giving up on browsing
+                return replan("The narrow sweep " .. (prices and "came back empty" or "got no answer") .. ", so whole item classes are swept instead (slower).")
+            end
+            M.browseBroken = true
+            return replan("The fast sweep " .. (prices and "came back empty" or "got no answer from the game")
+                .. ", so the scan goes item by item from here on (slower, same results).")
+        end
+        M.Sweeps()[job.key] = { t = time(), rows = rows }
+    end
+
     local ahead, probes = {}, {}
     for _, itemID in ipairs(job.items) do
-        local price, d = prices[itemID], R.Get(itemID)
-        if self.finds[itemID] or (price and live.always and live.always[itemID])
-            or (price and d and price <= d.ref * (1 - discount)) then
-            ahead[#ahead + 1] = { itemID = itemID, cand = true }
-        elseif price and not M.browseChecked and #probes < 3 then
-            -- once per session: look a few ordinary items up directly to make sure the
-            -- browse prices mean what we think they mean
+        local price = prices[itemID]
+        if self:WorthALook(itemID, price) then
+            ahead[#ahead + 1] = { itemID = itemID, cand = true, price = price }
+        elseif price and not M.browseChecked and #probes < 3 and #(M.itemKeys[itemID] or {}) <= 1 then
+            -- once per session: look a few ordinary items up directly to make sure these
+            -- prices mean what we think they mean
             probes[#probes + 1] = { itemID = itemID, cand = true, probe = price }
         end
     end
@@ -329,7 +507,7 @@ function AF:LiveProbe(job, res)
         if p.bad >= math.min(2, p.want) then
             AF.Market.browseBroken = true
             self:Print("The fast sweep's prices didn't match the real listings, so the scan goes item by item from here on (slower, same results).")
-            live.todo = {} -- start the pass again, one by one
+            live.todo, live.priority = {}, nil -- start the pass again, one by one
         end
     end
 end
@@ -358,7 +536,7 @@ function AF:LiveStep()
         live.paused = nil
         self:UpdateStatus()
     end
-    if M.Busy() then return again(0.2) end
+    if M.Busy() then return again(0.05) end
 
     if not live.todo or #live.todo == 0 then
         if live.todo and live.passStart then live.lastPass = GetTime() - live.passStart end
@@ -371,18 +549,29 @@ function AF:LiveStep()
         end
     end
 
-    local job = table.remove(live.todo, 1)
+    local job
+    if live.priority and not live.todo[1].cand and GetTime() - (live.priorityAt or 0) >= PRIORITY_EVERY then
+        job = live.priority
+    else
+        job = table.remove(live.todo, 1)
+    end
+    if job == live.priority then live.priorityAt = GetTime() end
     live.requests = (live.requests or 0) + 1
     live.current = job -- so a scan put on hold mid-request can do this one again
-    if job.browse then
-        live.note = "sweeping " .. ClassName(job.classID)
+
+    if job.batch or job.browse then
+        live.note = job.batch and (job == live.priority and "best prospects" or "watch list")
+            or (live.unswept or 0) > 0 and string.format("learning gear listings, %d corners to go", live.unswept)
+            or "sweeping " .. ClassName(job.filter.classID)
         self:UpdateStatus()
-        M.Browse(job.classID, function(prices, rows, why)
+        local function swept(prices, rows, why)
             if not (live.running and live.token == token) then return end
             live.current = nil
             self:LiveSwept(job, prices, rows, why)
+            if self.findsDirty then self:Reanalyze() end
             again(0)
-        end)
+        end
+        if job.batch then M.SearchKeys(job.keys, job.items, swept) else M.Browse(job.filter, swept) end
         return
     end
 
@@ -391,17 +580,32 @@ function AF:LiveStep()
         live.note = note
         self:UpdateStatus()
     end
-    M.Search(job.itemID, function(res)
+    local function looked(res)
         if not (live.running and live.token == token) then return end
         live.current = nil
         if res then
             if job.probe then self:LiveProbe(job, res) end
             local v, isNew = AF:Consider(job.itemID, R.Entries(res), "live")
-            if isNew then AF:AlertFind(v) end
+            if job.cand and not job.probe then live.judged[job.itemID] = { price = job.price, at = GetTime() } end
+            if isNew then
+                AF:AlertFind(v)
+                -- keep an eye on it from now on, not only from the next pass
+                local lead, keys = live.priority, M.CanBrowse() and M.KeysFor(job.itemID)
+                if lead and keys and #lead.keys + #keys <= BATCH_KEYS and not tContains(lead.items, job.itemID) then
+                    lead.items[#lead.items + 1] = job.itemID
+                    for _, k in ipairs(keys) do lead.keys[#lead.keys + 1] = k end
+                end
+            end
         end
         if AF.findsDirty then AF:Reanalyze() end
         again(0)
-    end)
+    end
+    local d = R.Get(job.itemID)
+    if job.cand and d and live.kind ~= "bulk" then
+        M.SearchLow(job.itemID, d.ref * (self.settings.holdShare or 0.9), looked)
+    else
+        M.Search(job.itemID, looked)
+    end
 end
 
 -- resume (optional): a scan put on hold by AF:HoldLive, to carry on from where it was
@@ -437,20 +641,20 @@ function AF:StartLive(kind, resume)
     local live = self.live
     live.running, live.list, live.pass, live.paused, live.kind = true, list, 0, nil, kind
     live.todo, live.note, live.lastPass, live.probe, live.current = nil, nil, nil, nil, nil
+    live.judged, live.always, live.priority, live.unswept = {}, {}, nil, nil
     live.token = (live.token or 0) + 1
     local name = kind == "bulk" and "Trade goods scan" or "Live scan"
     if resume and resume.todo and #resume.todo > 0 then
         -- carry on with what was left of the pass
         live.todo, live.pass, live.lastPass = resume.todo, resume.pass or 1, resume.lastPass
         live.passStart = nil -- this pass was interrupted, so its time isn't worth reporting
-        live.always = {}
         for _, e in ipairs(list) do
             if e.reset then live.always[e.itemID] = true end
         end
         self:Print(string.format("%s picked up where it left off (pass %d).", name, live.pass))
     else
         self:Print(string.format("%s started: watching %d items%s.", name, #list,
-            AF.Market.CanBrowse() and ", a whole item class per sweep" or ", one by one"))
+            AF.Market.CanSearchKeys() and ", up to 100 per request" or AF.Market.CanBrowse() and ", in sweeps" or ", one by one"))
     end
     self:UpdateStatus()
     if self.RefreshUI then self:RefreshUI() end
@@ -498,6 +702,7 @@ function AF:StopLive(quiet)
     if not live.running then return end
     live.running, live.paused = false, nil
     live.token = (live.token or 0) + 1
+    AF.Market.DropSweep()
     if not quiet then self:Print((live.kind == "bulk" and "Trade goods scan" or "Live scan") .. " stopped.") end
     self:UpdateStatus()
     if self.RefreshUI then self:RefreshUI() end
