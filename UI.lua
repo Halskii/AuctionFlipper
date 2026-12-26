@@ -429,7 +429,7 @@ function AF:BuildDealsView(p, v)
             return "Watching. Nothing is listed far enough under its usual price right now.\n|cffc0c0c0That is normal: in testing a real one turned up a few times an hour across the whole house. You'll hear a sound and see it here.|r"
         end
         if not AF.ahOpen then return "Open the auction house, then press Start live scan." end
-        return "Press |cffffd100Start live scan|r and leave this tab open.\n|cffc0c0c0It watches items with steady prices and daily sales, and flags a listing that is 25% or more under the usual price while the next listing is still at the old price.|r"
+        return "Press |cffffd100Start live scan|r and leave this tab open.\n|cffc0c0c0It watches items with steady prices and daily sales, and flags a listing that is 25% or more under the usual price (20% on fast sellers) while the next listing is still at the old price.|r"
     end
 
     function v:Refresh()
@@ -446,6 +446,7 @@ function AF:BuildDealsView(p, v)
                 if quality and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[quality] then
                     name = ITEM_QUALITY_COLORS[quality].hex .. name .. "|r"
                 end
+                if deal.thin then name = "|cffff9a33thin|r " .. name end
                 if deal.overBudget then name = "|cffff9a33!|r " .. name end
                 row.icon:SetTexture(icon or 134400)
                 row.cells.item:SetText(name)
@@ -545,12 +546,17 @@ function AF:BuildRow(view, i)
         if (d.paid or 0) > 0 then
             GameTooltip:AddDoubleLine("Buyers paid (24h average)", AF.FormatMoney(d.paid), 1, 1, 1, 1, 1, 1)
         end
+        if d.week then
+            GameTooltip:AddDoubleLine("Buyers paid (" .. R.WeekText() .. ")", AF.FormatMoney(d.week), 1, 1, 1, 1, 1, 1)
+        end
         GameTooltip:AddDoubleLine("Relist at", AF.FormatMoney(d.exit), 1, 1, 1, 1, 1, 1)
         GameTooltip:AddDoubleLine(string.format("AH cut (%d%%)", cut * 100 + 0.5), "-" .. AF.FormatMoney(d.exit * cut), 1, 1, 1, 1, 0.6, 0.6)
         GameTooltip:AddDoubleLine(string.format("Deposit x %d failed posting%s", s.failPosts or 1, (s.failPosts or 1) == 1 and "" or "s"),
             "-" .. AF.FormatMoney(d.depositCost), 1, 1, 1, 1, 0.6, 0.6)
         GameTooltip:AddLine("  " .. (DEPOSIT_KIND[d.depositKind or "guess"] or ""), 0.6, 0.6, 0.6, true)
         GameTooltip:AddDoubleLine("Profit", AF.FormatMoney(d.profit), 1, 1, 1, 0.2, 1, 0.2)
+        local mark = R.MarkText(d)
+        if mark then GameTooltip:AddLine(mark, 1, 1, 1, true) end
         if d.overBudget then
             for _, b in ipairs(d.budget) do GameTooltip:AddLine("Over your limit: " .. b.text, 1, 0.6, 0.2, true) end
         end

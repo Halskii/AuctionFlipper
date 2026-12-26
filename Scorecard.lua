@@ -134,6 +134,11 @@ function AF:BuildScorecardView(p, v)
             if lot.reset then
                 GameTooltip:AddLine("A reset: bought at the going price to relist above it.", 1, 0.82, 0, true)
             end
+            if lot.thin then
+                GameTooltip:AddLine("Thin: close to what buyers had paid that week.", 1, 0.6, 0.2, true)
+            elseif lot.second then
+                GameTooltip:AddLine("Found by the second rule (smaller discount, faster seller).", 0.6, 0.8, 1, true)
+            end
             if lot.ok == false then
                 GameTooltip:AddLine("The rule said no: " .. (lot.why or "?"), 1, 0.6, 0.2, true)
             elseif lot.ok == nil then

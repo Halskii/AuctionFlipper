@@ -351,6 +351,9 @@ function P.Refresh()
     f.lines[3].r:SetText((profit > 0 and "|cff1eff00" or "|cffff4040") .. coins(profit) .. "|r")
 
     local note = string.format("%d sold in the last day, usual price %s", v.sold or 0, AF.FormatMoney(v.ref))
+    if v.thin then
+        note = string.format("|cffff9a33Thin:|r buyers paid %s lately  -  %d sold in the last day", AF.FormatMoney(v.week), v.sold or 0)
+    end
     if v.overBudget then note = "|cffff9a33Over your per-buy limit|r  -  " .. note end
     local hovered = Hovered()
     local text, on, skip = "Buy", false, "Skip"

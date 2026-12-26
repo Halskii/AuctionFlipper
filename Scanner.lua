@@ -264,8 +264,7 @@ local REJUDGE = { find = 45, single = 120, bulk = 45 } -- seconds a verdict hold
 local function DealLine(itemID, kind)
     local d = R.Get(itemID)
     if not d then return nil end
-    local s = AF.settings
-    return d.ref * (1 - (kind == "bulk" and (s.bulkDiscount or 0.20) or (s.minDiscount or 0.25)))
+    return R.DealLine(d, kind == "bulk")
 end
 
 -- Splits items (best first) into requests of at most BATCH_KEYS keys. Gear whose keys
@@ -735,6 +734,7 @@ function AF:Why(text)
     print(string.format("  Price file (%s): usual price %s, %s; buyers paid %s; %d sold in the last day.", R.AgeText(), fm(d.ref),
         d.stable and "steady over the last 8 hours" or "|cffff9a33not steady over the last 8 hours|r",
         (d.paid or 0) > 0 and (fm(d.paid) .. " on average") or "nothing", d.sold or 0))
+    if d.week then print(string.format("  Buyers paid %s on average in the %s.", fm(d.week), R.WeekText())) end
     if not self.ahOpen then
         print("  Open the auction house to check its live listings.")
         return
@@ -763,6 +763,8 @@ function AF:Why(text)
             print(string.format("  |cff1eff00Yes:|r buy %s for %s, relist at %s each: profit %s (%d%%) after the cut and deposit.",
                 v.bulk and ("all " .. v.qty) or "the cheapest", fm(v.cost), fm(v.exit), fm(v.profit),
                 math.floor((v.roi or 0) * 100 + 0.5)))
+            local mark = R.MarkText(v)
+            if mark then print("  " .. mark) end
         end
         for _, b in ipairs(v.budget or {}) do print("  |cffff9a33Your limit:|r " .. b.text) end
     end)

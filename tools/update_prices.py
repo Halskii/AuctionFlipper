@@ -23,6 +23,11 @@ What the addon gets for every item (prices in copper, per unit):
     listings  number of listings
     depth     units listed within 5% of the lowest price (how thick the floor is)
     listed    units listed in total
+    week      average price paid over the last 7 days, one-per-listing items only (0 = unknown)
+
+The feed only knows the last 24 hours of sales for a whole house, so the 7-day figure is
+built up here: price_history.json.gz (next to this script) keeps a few samples a day. It
+covers one more day each day until it reaches seven; `days` in Data.lua says how many.
 """
 import argparse
 import gzip
@@ -44,9 +49,13 @@ USER_AGENT = "AuctionFlipper-updater/1.0 (personal WoW Forever addon; one reques
 MIN_AGE_MINUTES = 50      # the feed asks for at most one poll an hour per house
 WINDOW = 8                # hours of lowest prices used for the reference price
 STABLE_SPREAD = 1.15      # 75th/25th percentile of those hours must stay within this
+WEEK_DAYS = 7             # days of sales behind the average paid price
+SAMPLE_HOURS = 5          # keep a sample of the last 24 hours of sales this often
+SAMPLE_SLACK = 3.5        # a sample may be this many hours off the day it stands for
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "update_prices.log")
+HISTORY = os.path.join(HERE, "price_history.json.gz")
 
 
 def log(msg):
@@ -118,22 +127,86 @@ def build(house):
     return rows, snap
 
 
-def lua(rows, snap, key, fetched):
+def day_sales(house):
+    """{id: [units, copper]} sold in the last 24 hours, one-per-listing items only."""
+    idx = {name: i for i, name in enumerate(house["f"])}
+    vol, value = idx["vol24"], idx["value24"]
+    out = {}
+    for it in house["items"]:
+        o = it.get("o") or []
+        if it.get("nc") and len(o) > max(vol, value) and o[vol] and o[value]:
+            out[str(it["id"])] = [int(o[vol]), int(o[value])]
+    return out
+
+
+def load_history(key):
+    """Saved samples, oldest first. Anything unreadable or from another house counts as none."""
+    try:
+        with gzip.open(HISTORY, "rt", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("house") == key:
+            return sorted(data["samples"], key=lambda s: s["t"])
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log(f"note: starting a new price history ({type(e).__name__}: {e})")
+    return []
+
+
+def save_history(key, samples):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(HISTORY), prefix="price_history.", suffix=".tmp")
+    os.close(fd)
+    try:
+        with gzip.open(tmp, "wt", encoding="utf-8") as f:
+            json.dump({"house": key, "samples": samples}, f, separators=(",", ":"))
+        os.replace(tmp, HISTORY)
+    except Exception:
+        os.remove(tmp)
+        raise
+
+
+def add_sample(samples, snap, sales):
+    """The samples to keep from now on."""
+    keep = [s for s in samples if 0 < snap - s["t"] <= ((WEEK_DAYS - 1) * 24 + SAMPLE_SLACK) * 3600]
+    if not keep or snap - keep[-1]["t"] >= SAMPLE_HOURS * 3600:
+        keep.append({"t": snap, "i": sales})
+    return keep
+
+
+def week_paid(samples, snap, sales):
+    """({id: average price paid}, days covered): today plus one sample for each day before."""
+    chosen = [sales]
+    for day in range(1, WEEK_DAYS):
+        want = snap - day * 86400
+        near = min(samples, key=lambda s: abs(s["t"] - want), default=None)
+        if near and abs(near["t"] - want) <= SAMPLE_SLACK * 3600:
+            chosen.append(near["i"])
+    total = {}
+    for part in chosen:
+        for item, (units, copper) in part.items():
+            t = total.setdefault(item, [0, 0])
+            t[0] += units
+            t[1] += copper
+    return {int(i): int(round(c / u)) for i, (u, c) in total.items() if u}, len(chosen)
+
+
+def lua(rows, snap, key, fetched, week, days):
     out = [
         "-- Written by tools/update_prices.py. Do not edit: it is replaced on every update.",
         "-- Prices: auctionhouse.tk.gg, derived from Blizzard's hourly auction house data.",
         "AuctionFlipperData = {",
-        "    v = 2,",
+        "    v = 3,",
         f"    t = {snap},",
         f"    fetched = {fetched},",
         f'    house = "{key}",',
         '    source = "auctionhouse.tk.gg",',
         f"    count = {len(rows)},",
-        "    -- [itemID] = { ref, paid, sold, ask, ask2, stable, single, listings, depth, listed }",
+        f"    days = {days},",
+        "    -- [itemID] = { ref, paid, sold, ask, ask2, stable, single, listings, depth, listed, week }",
         "    items = {",
     ]
     for item_id in sorted(rows):
-        out.append(f"[{item_id}]={{{','.join(str(x) for x in rows[item_id])}}},")
+        out.append(f"[{item_id}]={{{','.join(str(x) for x in rows[item_id])},{week.get(item_id, 0)}}},")
     out += ["    },", "}", ""]
     return "\n".join(out)
 
@@ -190,9 +263,20 @@ def main():
         log(f"FAILED: only {len(rows)} items in the answer, which looks wrong; keeping the old prices")
         return 1
 
+    # the 7-day paid prices are an extra: if they fail, the hourly prices are still written
+    week, days = {}, 0
+    try:
+        sales = day_sales(house)
+        samples = load_history(key)
+        week, days = week_paid(samples, snap, sales)
+        if snap and not args.from_file:
+            save_history(key, add_sample(samples, snap, sales))
+    except Exception as e:
+        log(f"note: no 7-day paid prices this time ({type(e).__name__}: {e})")
+
     # a file built from a saved download doesn't count as a fetch, so the next real
     # update is never skipped as "too soon"
-    text = lua(rows, snap, key, 0 if args.from_file else now)
+    text = lua(rows, snap, key, 0 if args.from_file else now, week, days)
     fd, tmp = tempfile.mkstemp(dir=out_dir, prefix="Data.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
@@ -208,7 +292,7 @@ def main():
 
     stable = sum(1 for r in rows.values() if r[5])
     age = (now - snap) / 60 if snap else 0
-    log(f"ok: {len(rows)} items ({stable} with a steady price), snapshot {age:.0f} minutes old -> {out_path}")
+    log(f"ok: {len(rows)} items ({stable} with a steady price), paid prices over {days} day{'' if days == 1 else 's'}, snapshot {age:.0f} minutes old -> {out_path}")
     return 0
 
 

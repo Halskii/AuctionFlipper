@@ -57,6 +57,7 @@ function L.Buy(itemID, qty, total)
     if plan then
         lot.ref, lot.plan = plan.ref, plan.exit
         lot.reset = plan.reset or nil
+        lot.thin, lot.second = plan.thin or nil, plan.second or nil
         lot.ok = not plan.rejected and not plan.overBudget
         if plan.exit then
             lot.planProfit = (plan.exit * (1 - (AF.settings.cut or 0.05)) - (plan.depositCost or 0)) * qty - total

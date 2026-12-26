@@ -12,6 +12,13 @@ AF.defaults = {
     holdShare = 0.90,       -- the NEXT listing must still be at least this share of the usual price
     maxCheap = 3,           -- more listings than this under the usual price = the price is falling
     minSold = 5,            -- units sold in the last day needed before an item is trusted
+    -- The second buying rule: a smaller discount is enough on an item that sells faster, when
+    -- the next listing is closer to the usual price and buyers really paid that much this week
+    secondRule = true,
+    secondDiscount = 0.20,  -- a listing must be this far under the usual price AND the paid price
+    secondHold = 0.95,      -- the next listing must still be at least this share of the usual price
+    secondSold = 10,        -- units sold in the last day
+    paidCheck = false,      -- true: hide first-rule deals that aren't minDiscount under the paid price
     minProfit = 500,        -- minimum profit per buy after the cut and deposit (5 silver)
     minROI = 0.15,          -- minimum return on the gold spent (15%)
     failPosts = 1,          -- failed postings assumed per flip: that many deposits count as a cost
@@ -209,6 +216,9 @@ local numericSettings = {
     holdShare = { scale = 0.01, label = "% of the usual price the next listing must still be at" },
     maxCheap = { scale = 1, label = "most listings allowed under the usual price" },
     minSold = { scale = 1, label = "units sold in the last day needed to trust an item" },
+    secondDiscount = { scale = 0.01, label = "Second rule: % under both the usual and the paid price" },
+    secondHold = { scale = 0.01, label = "Second rule: % of the usual price the next listing must still be at" },
+    secondSold = { scale = 1, label = "Second rule: units sold in the last day" },
     bulkDiscount = { scale = 0.01, label = "Bulk: % under the usual price the cheapest units must be" },
     bulkShare = { scale = 0.01, label = "Bulk: cheap group may be at most this % of a day's sales" },
     bulkMinSold = { scale = 1, label = "Bulk: units sold in the last day needed to trust a stackable" },
@@ -229,7 +239,7 @@ local numericSettings = {
     postDuration = { scale = 1, label = "post duration used for deposits and posting: 1=2h 2=8h 3=24h" },
 }
 local boolSettings = { "includeGear", "bulkAll", "resets", "tooltip", "autoOpen", "undercutCheck", "affordOnly",
-    "alertSound", "craftInfo", "popup" }
+    "alertSound", "craftInfo", "popup", "secondRule", "paidCheck" }
 
 local function ShowConfig()
     local s = AF.settings

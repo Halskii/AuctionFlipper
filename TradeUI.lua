@@ -507,12 +507,13 @@ function AF:BuildBuyView(p, v)
                 AF.FormatMoney(a.depositCost * a.qty), s.failPosts or 1, (s.failPosts or 1) == 1 and "" or "s",
                 AF.FormatMoney(a.profit), math.floor((a.roi or 0) * 100 + 0.5), a.sold or 0)
         end
+        local mark = AF.Ref.MarkText(a)
         return head .. string.format(
             "%s, relist at %s (next listing %s, usual %s)  -  less the %d%% cut and %s for %d lost deposit%s: profit %s, %d%% return  -  %d sold in the last day",
             AF.FormatMoney(a.cost), AF.FormatMoney(a.exit), AF.FormatMoney(a.next), AF.FormatMoney(a.ref),
             math.floor((s.cut or 0.05) * 100 + 0.5), AF.FormatMoney(a.depositCost), s.failPosts or 1,
             (s.failPosts or 1) == 1 and "" or "s", AF.FormatMoney(a.profit), math.floor((a.roi or 0) * 100 + 0.5),
-            a.sold or 0)
+            a.sold or 0) .. (mark and ("  -  " .. mark) or "")
     end
 
     -- The highest unit price the rule would still buy at.

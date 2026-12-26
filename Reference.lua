@@ -10,12 +10,16 @@ local ADDON, AF = ...
 --   sold    units sold in the last 24 hours (the feed's estimate)
 --   stable  whether the lowest price held steady over those 8 hours
 --   single  whether it sells one per listing (not a stackable commodity)
+--   week    average price buyers paid over the last 7 days (single items)
 --
 -- The rule (AF.Evaluate) is the only pattern that made money when replayed on this
 -- house's own data: ONE listing far under a price that has been steady for hours,
 -- on an item that sells every day, while the next listing is still at the old price.
 -- When the next listings are cheap too, the price is simply falling, and buying
 -- lost money about three times out of four.
+--
+-- A second rule accepts a smaller discount under stricter conditions (R.SecondLine).
+-- The price paid over the week marks the weaker finds of the first rule: see v.thin.
 
 local R = {}
 AF.Ref = R
@@ -39,7 +43,8 @@ function R.Get(itemID)
             -- depth and listed are nil in price files written before v2 of the updater
             e = { ref = row[1], paid = row[2], sold = row[3], ask = row[4], ask2 = row[5],
                   stable = row[6] == 1, single = row[7] == 1, listings = row[8],
-                  depth = row[9], listed = row[10] }
+                  depth = row[9], listed = row[10],
+                  week = (row[11] or 0) > 0 and row[11] or nil } -- since v3 of the updater
         else
             e = false
         end
@@ -52,6 +57,17 @@ end
 function R.Price(itemID)
     local e = R.Get(itemID)
     return e and e.ref or nil
+end
+
+-- How many days of sales are behind the week's paid price (it grows to 7), 0 = none yet.
+function R.WeekDays()
+    local d = _G.AuctionFlipperData
+    return d and d.days or 0
+end
+
+function R.WeekText()
+    local n = R.WeekDays()
+    return n == 1 and "last day" or string.format("last %d days", n)
 end
 
 -- Whether the price file says how thick each item's floor is (needed to look for resets).
@@ -104,6 +120,8 @@ function R.PrintData()
     end
     AF:Print(string.format("Price file: %d items for %s from %s, %s (%s).", d.count or 0, d.house or "?",
         d.source or "?", R.AgeText(), R.Fresh() and "fresh" or "TOO OLD: no deals will be shown"))
+    print(R.WeekDays() > 0 and string.format("  Prices buyers paid cover the %s%s.", R.WeekText(), R.WeekDays() < 7 and " (it grows to 7)" or "")
+        or "  It has no paid prices for the week yet: run the current tools\\update_prices.py.")
     print("  The game only reads the file at login or /reload, so /reload after the updater runs.")
 end
 
@@ -315,6 +333,43 @@ function R.UnderLine(d, entries)
     return under, cost, top, nextEntry, limit
 end
 
+-- The second rule's price limit for a single item: the most a listing may cost to pass with
+-- the smaller discount. nil and the reason when the item doesn't qualify.
+function R.SecondLine(d)
+    local s = AF.settings
+    if not s.secondRule then return nil end
+    local need = s.secondSold or 10
+    if (d.sold or 0) < need then return nil, string.format("%d sold in the last day, needs %d", d.sold or 0, need) end
+    if not d.week then return nil, "no paid prices on file" end
+    local share = 1 - (s.secondDiscount or 0.20)
+    if d.week < d.ref then
+        return d.week * share, string.format("buyers paid only %s in the %s", AF.FormatMoney(d.week), R.WeekText())
+    end
+    return d.ref * share, nil
+end
+
+-- One line on how solid a find is, or nil: a warning when it is thin, or which rule it passed.
+function R.MarkText(v)
+    if v.bulk or v.reset then return nil end
+    if v.thin then
+        local under = math.floor((v.weekUnder or 0) * 100 + 0.5)
+        return string.format("|cffff9a33Thin:|r %s what buyers paid in the %s (%s)",
+            under > 0 and ("only " .. under .. "% under") or "not under", R.WeekText(), AF.FormatMoney(v.week))
+    end
+    if v.second then
+        return string.format("|cff1eff00%d%% rule:|r sells fast, and %d%% under what buyers paid in the %s",
+            math.floor((AF.settings.secondDiscount or 0.20) * 100 + 0.5),
+            math.floor((v.weekUnder or 0) * 100 + 0.5), R.WeekText())
+    end
+end
+
+-- The most a listing may cost to be worth a closer look, whichever rule it falls under.
+function R.DealLine(d, bulk)
+    local s = AF.settings
+    if bulk then return d.ref * (1 - (s.bulkDiscount or 0.20)) end
+    return math.max(d.ref * (1 - (s.minDiscount or 0.25)), (R.SecondLine(d)) or 0)
+end
+
 -- entries: listings from OTHER sellers, cheapest first: { unit = copper for ONE, qty = how
 -- many are available at that price }
 -- Returns a verdict table:
@@ -326,6 +381,11 @@ end
 --   ref, paid, sold     from the price file
 --   next                unit price of the first listing still at the usual price
 --   under, limit        how much sits under the usual price, and how much is allowed
+--   week                average price paid over the last days, or nil
+--   weekUnder           how far the price is under that (0.25 = 25%; negative = above it)
+--   thin                passed the first rule, but isn't that far under what buyers paid:
+--                       in the replay such finds made about half as much per gold spent
+--   second              true when it was judged by the second rule
 --   exit                the price to relist at
 --   deposit, depositKind, depositCost   per-unit deposit and the part counted as a cost
 --   profitUnit, profit, roi             after the AH cut and the deposit cost
@@ -373,14 +433,31 @@ function AF.Evaluate(itemID, entries, opts)
 
     local discount = bulk and (s.bulkDiscount or 0.20) or (s.minDiscount or 0.25)
     local dealLine = d.ref * (1 - discount)
+    local secondLine, secondWhy
+    if not bulk then
+        secondLine, secondWhy = R.SecondLine(d)
+        if low.unit > dealLine and secondLine and low.unit <= secondLine then
+            v.second, dealLine = true, secondLine
+        end
+        v.week = d.week
+        if d.week then
+            v.weekUnder = 1 - low.unit / d.week
+            v.thin = not v.second and low.unit > d.week * (1 - discount) or nil
+        end
+    end
     local under, underCost, top, nextEntry, limit = R.UnderLine(d, entries)
     v.under, v.limit, v.next = under, limit, nextEntry and nextEntry.unit or nil
 
     if low.unit > dealLine then
         local pct = math.floor((1 - low.unit / d.ref) * 100 + 0.5)
         if pct > 0 then
-            veto(string.format("cheapest is only %d%% under the usual price (needs %d%%)", pct,
-                math.floor(discount * 100 + 0.5)))
+            local more = ""
+            if not bulk and secondWhy and low.unit <= d.ref * (1 - (s.secondDiscount or 0.20)) then
+                more = string.format("; the %d%% rule doesn't apply: %s",
+                    math.floor((s.secondDiscount or 0.20) * 100 + 0.5), secondWhy)
+            end
+            veto(string.format("cheapest is only %d%% under the usual price (needs %d%%)%s", pct,
+                math.floor(discount * 100 + 0.5), more))
         else
             veto("nothing is listed under the usual price")
         end
@@ -393,6 +470,20 @@ function AF.Evaluate(itemID, entries, opts)
         else
             veto(string.format("%d listings are under the usual price: it is falling, not a one-off", under))
         end
+    elseif v.second then
+        local after = nextEntry.unit -- the next price up, whichever side of the 90% line it is on
+        for i = 2, #entries do
+            if entries[i].unit > low.unit then after = entries[i].unit break end
+        end
+        if after < d.ref * (s.secondHold or 0.95) then
+            veto(string.format("at %d%% under, the next price has to be at %d%% of the usual price or more; it is at %d%%",
+                math.floor((1 - low.unit / d.ref) * 100 + 0.5), math.floor((s.secondHold or 0.95) * 100 + 0.5),
+                math.floor(after / d.ref * 100)))
+        end
+    end
+    if v.thin and s.paidCheck then
+        veto(string.format("only %d%% under what buyers paid in the %s (paidCheck needs %d%%)",
+            math.max(0, math.floor(v.weekUnder * 100 + 0.5)), R.WeekText(), math.floor(discount * 100 + 0.5)))
     end
 
     -- A stackable is bought as the whole group under the old price: anything left
@@ -601,7 +692,7 @@ function R.Watchlist(kind, noCap)
                 if ok and maxPrice > 0 and ref * 0.5 > maxPrice then ok = false end
             end
             if ok then
-                local hot = row[4] <= ref * (1 - discount)
+                local hot = row[4] <= R.DealLine(R.Get(itemID), bulk)
                 added = true
                 list[#list + 1] = { itemID = itemID, hot = hot, reset = isReset or nil, win = wins[itemID],
                     score = ref * (bulk and sold or math.min(sold, 24)) }

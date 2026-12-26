@@ -35,6 +35,24 @@ An item's listings pass only when all of this is true:
 | Return on the gold spent | 15% or more | `minROI` |
 | Price file age | 3 hours at most | `maxDataHours` |
 
+**The second rule** lets a smaller discount through on an item that sells faster. All the
+other checks stay the same. Switch it off with `/flip set secondRule off`.
+
+| Check | Default | Setting |
+| --- | --- | --- |
+| Cheapest listing under the usual price **and** under what buyers paid this week by | 20% or more | `secondDiscount` |
+| The next price up is still at | 95% or more of the usual price | `secondHold` |
+| Sold in the last day | 10 or more | `secondSold` |
+
+**Thin deals.** A first-rule deal that isn't also 25% under what buyers paid this week is
+marked **thin** in Deals, Buy, the popup and the scorecard. Thin deals still earned in
+testing, only about half as much per gold spent, so take the others first when gold is
+short. `/flip set paidCheck on` hides them.
+
+The paid price for the week is collected by `update_prices.py`, because the feed only gives
+the last 24 hours. It covers one more day each day until it reaches seven
+(`/flip data` shows how many).
+
 Your own limits are applied on top: one buy may use at most 25% of your gold
 (`maxItemShare`), and **Only what I can afford** hides anything over that.
 
@@ -281,6 +299,11 @@ percent (`/flip set minDiscount 30`).
   hour across the whole house, one unit each); the ones nobody bought lost 81% of the
   time. That is a small sample, sales in the feed are estimates, and deposits were not
   in that replay (they are in the addon's numbers).
+- The second rule and the thin mark were replayed on 30 days of hourly data for 236 items,
+  selling with 8-hour posts overnight: 164 first-rule finds returned +25% (12% losers). The
+  88 that were also 25% under the week's paid price returned +33%, the 76 thin ones +16%.
+  The second rule added 16 finds, +18%, no losers; without the paid price 38 finds, +14%,
+  11% losers. 16 finds is a small sample.
 - The Bulk rule has **not** been replayed on history: the hourly feed has prices but not
   how many units sit at each price, which is what the rule needs. What the history did
   show is that cheap lots of stackables are small (typically 20 to 100 units) and most

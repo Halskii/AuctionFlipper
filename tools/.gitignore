@@ -1,2 +1,4 @@
 update_prices.log
 __pycache__/
+price_history.json.gz
+*.tmp
